@@ -703,7 +703,7 @@ SETUP /media --transport=RTP/AVP/TCP;unicast;interleaved=2-3
 
 fuzz 目标继续使用 `aflnet.cmd` 中的 AFLNet 插桩程序；覆盖率目标由 `source_coverage.target_cmd` 单独指定。两者使用不同的服务端口，例如 live555 使用 8554，live555-cov 使用 8555。独立目标每个用例重新启动，并使用该用例专属的 `GCOV_PREFIX`、`GCOV_PREFIX_STRIP=0` 收集 `.gcda`，不读取或清空构建目录中的历史 `.gcda`。收集器复制 `.gcno` 到专属目录，调用与编译器版本匹配的 `gcov --json-format --branch-probabilities --branch-counts`，基于原始计数计算累计覆盖及当前用例新增覆盖。不要求安装 gcovr、lcov 或前端依赖。
 
-配置的旧版 gcov 不支持 `--json-format` 时自动改用 `--intermediate-format`。GCC 4–8 的仅声明编译单元可能只产生包含 magic、version、stamp 的 `.gcno` 文件头（可带零结束标记），不含函数记录，gcov 成功退出却不生成 `.gcov`。采集器仅在确认该格式且没有错误诊断时将其作为空覆盖单元处理，并记录到 `source_coverage/gcov_empty_units.json`，不添加虚假的可执行行或覆盖计数。普通 `.gcno` 缺失报告仍报错，错误包含 gcov 程序名及 stdout/stderr，便于区分版本不匹配、文件损坏和输出失败；整个构建没有可采集源码时仍终止。
+配置的旧版 gcov 不支持 `--json-format` 时自动改用 `--intermediate-format`。GCC 4–8 的仅声明编译单元可能只产生包含 magic、version、stamp 的 `.gcno` 文件头（可带零结束标记），不含函数记录，gcov 成功退出却不生成 `.gcov`。采集器仅在确认该格式且没有错误诊断时将其作为空覆盖单元处理；`<文件>:no functions found` 属于这类空单元的正常诊断，允许与缺失 `.gcda` 的“assuming not executed”提示一起出现。仍要求 gcov 成功退出、文件头确认没有函数记录，且 stderr 不含其他诊断。跳过原因及原始输出记录到 `source_coverage/gcov_empty_units.json`，不添加虚假的可执行行或覆盖计数。普通 `.gcno` 缺失报告仍报错，错误包含 gcov 程序名及 stdout/stderr，便于区分版本不匹配、文件损坏和输出失败；整个构建没有可采集源码时仍终止。
 
 配置示例见 `benchmarks/rtsp_live555_coverage.example.json`。把其中的 `source_coverage` 段加入实际 fuzz 配置后，`fuzz`/`run` 自动收集；示例自身用于独立收集现有 queue，`aflnet.dry_run=true` 不影响独立 `coverage` 命令。`build_root` 要包含这份覆盖率二进制对应的全部 `.gcno`；`source_root` 是覆盖率版本源码根目录，文件路径相对此目录展示。编译时建议使用 `--coverage -O0 -g`，保持源码、二进制和 `.gcno` 同一版本。gcov JSON 与 GCOV_PREFIX 的语义以 [GCC gcov 文档](https://gcc.gnu.org/onlinedocs/gcc/Invoking-Gcov.html) 和 [覆盖数据重定位文档](https://gcc.gnu.org/onlinedocs/gcc/Cross-profiling.html) 为准。
 

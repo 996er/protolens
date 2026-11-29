@@ -197,8 +197,13 @@ class SourceCoverageCollector:
         if not reports:
             # Older gcov may return zero even for invalid inputs. Only accept
             # an actually empty legacy notes header, with no error diagnostics.
+            # "no functions found" is the expected diagnostic for such a unit,
+            # not a compiler-version mismatch or a missing coverage report.
             harmless_stderr = all(
-                line.strip().endswith("cannot open data file, assuming not executed")
+                line.strip().endswith((
+                    "cannot open data file, assuming not executed",
+                    ":no functions found", ": no functions found",
+                ))
                 for line in run.stderr.splitlines() if line.strip()
             )
             if harmless_stderr and _empty_legacy_notes(mirrored):
