@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from argparse import ArgumentParser, Namespace
+from dataclasses import replace
 from pathlib import Path
 import json
 import sys
@@ -95,6 +96,15 @@ def build_parser() -> ArgumentParser:
     coverage_parser.add_argument("--config", required=True)
     coverage_parser.add_argument("--output-dir", help="AFLNet output directory; defaults to aflnet.cmd -o")
     coverage_parser.add_argument("--once", action="store_true", help="collect the current queue and exit")
+    coverage_parser.add_argument(
+        "--queue-only",
+        action="store_true",
+        help="replay only AFLNet output/queue/ (exclude monitor_import_queue) into an isolated evaluation directory",
+    )
+    coverage_parser.add_argument(
+        "--coverage-dir",
+        help="optional destination directory for coverage artifacts (defaults to run_dir/source_coverage or source_coverage_queue_only)",
+    )
     coverage_parser.set_defaults(func=cmd_coverage)
     serve_parser = subparsers.add_parser("coverage-serve", help="serve previously generated coverage HTML")
     serve_parser.add_argument("--run-dir", required=True)
@@ -110,7 +120,29 @@ def cmd_coverage(args: Namespace) -> dict[str, object]:
     output = Path(args.output_dir).resolve() if args.output_dir else options.output_dir
     if output is None or not (output / "queue").is_dir():
         raise ValueError("coverage requires an AFLNet output directory containing queue/")
-    collector = SourceCoverageCollector(config, output)
+    queue_only = bool(getattr(args, "queue_only", False))
+    coverage_dir_arg = getattr(args, "coverage_dir", None)
+    if coverage_dir_arg:
+        coverage_root = Path(coverage_dir_arg).expanduser().resolve()
+    elif queue_only:
+        coverage_root = config.run_dir / "source_coverage_queue_only"
+    else:
+        coverage_root = None
+    # Offline coverage commands (especially --queue-only for Vanilla/V6) may run
+    # on configs that had online source_coverage disabled during fuzzing.
+    if not config.source_coverage.enabled:
+        updated_cov = replace(
+            config.source_coverage,
+            enabled=True,
+            include_monitor_imports=False if queue_only else config.source_coverage.include_monitor_imports,
+        )
+        config = replace(config, source_coverage=updated_cov)
+    collector = SourceCoverageCollector(
+        config,
+        output,
+        root=coverage_root,
+        include_monitor_imports=False if queue_only else None,
+    )
     try:
         if args.once:
             collector.initialize()
@@ -124,9 +156,13 @@ def cmd_coverage(args: Namespace) -> dict[str, object]:
         pass
     finally:
         collector.close()
-    return {"coverage_dir": str(collector.root), "collector_error": collector.error,
-            "processed": len(collector.state.get("cases", {})),
-            "failed": sum(case["status"] == "failed" for case in collector.state.get("cases", {}).values())}
+    return {
+        "coverage_dir": str(collector.root),
+        "queue_only": queue_only,
+        "collector_error": collector.error,
+        "processed": len(collector.state.get("cases", {})),
+        "failed": sum(case["status"] == "failed" for case in collector.state.get("cases", {}).values()),
+    }
 
 
 def cmd_coverage_serve(args: Namespace) -> dict[str, object]:

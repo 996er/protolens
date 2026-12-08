@@ -16,6 +16,8 @@ class StateAwareTestSynthesizer:
         conflicts: list[Conflict],
         protocol: str,
         fsm: ProtocolFSM | None = None,
+        *,
+        enable_seed_families: bool = True,
     ) -> list[SeedIntent]:
         conflict_index = {conflict.id: conflict for conflict in conflicts}
         counters: dict[str, int] = defaultdict(int)
@@ -26,7 +28,13 @@ class StateAwareTestSynthesizer:
                 continue
             conflict = conflict_index.get(path.conflict_id)
             family_id = stable_id("family", path.conflict_id)
-            for variant in _variants_for_path(path, conflict, protocol, fsm):
+            for variant in _variants_for_path(
+                path,
+                conflict,
+                protocol,
+                fsm,
+                enable_seed_families=enable_seed_families,
+            ):
                 messages = _clean_messages(variant["messages"], protocol)
                 if not messages:
                     continue
@@ -64,6 +72,8 @@ def _variants_for_path(
     conflict: Conflict | None,
     protocol: str,
     fsm: ProtocolFSM | None = None,
+    *,
+    enable_seed_families: bool = True,
 ) -> list[dict[str, Any]]:
     messages = _clean_messages(path.messages, protocol)
     variants: list[dict[str, Any]] = [
@@ -76,7 +86,7 @@ def _variants_for_path(
             "reason": "baseline calibration: " + str(path.calibration.get("status", "candidate")),
         }
     ]
-    if not messages:
+    if not messages or not enable_seed_families:
         return variants
 
     last_index = _last_mutation_index(path, messages)

@@ -74,11 +74,23 @@ def _merge(destination: dict[str, Any], source: dict[str, Any]) -> None:
 
 
 class SourceCoverageCollector:
-    def __init__(self, config: ProtoLensConfig, output_dir: Path) -> None:
+    def __init__(
+        self,
+        config: ProtoLensConfig,
+        output_dir: Path,
+        *,
+        root: Path | None = None,
+        include_monitor_imports: bool | None = None,
+    ) -> None:
         self.config = config
         self.settings = config.source_coverage
         self.output_dir = Path(output_dir)
-        self.root = config.run_dir / "source_coverage"
+        self.root = Path(root).resolve() if root is not None else (config.run_dir / "source_coverage")
+        self.include_monitor_imports = (
+            config.source_coverage.include_monitor_imports
+            if include_monitor_imports is None
+            else bool(include_monitor_imports)
+        )
         self.store = ArtifactStore(self.root)
         self.public = ArtifactStore(self.root / "html")
         self.stop_event = threading.Event()
@@ -112,7 +124,7 @@ class SourceCoverageCollector:
             executable = shutil.which(self.settings.target_cmd[0], path=self.settings.env.get("PATH"))
             if not executable:
                 raise ValueError(f"coverage target executable not found: {self.settings.target_cmd[0]}")
-            signature = hashlib.sha256(json.dumps({
+            signature_payload = {
                 "target": self.settings.target_cmd, "source_root": str(self.settings.source_root),
                 "target_sha256": hashlib.sha256(Path(executable).read_bytes()).hexdigest(),
                 "output_dir": str(self.output_dir.resolve()),
@@ -120,7 +132,10 @@ class SourceCoverageCollector:
                 "host": self.settings.host, "port": self.settings.port,
                 "protocol": self.config.protocol, "gcov": self.settings.gcov_binary,
                 "notes": [(str(p), hashlib.sha256(p.read_bytes()).hexdigest()) for p in self.notes],
-            }, sort_keys=True).encode()).hexdigest()
+            }
+            if not self.include_monitor_imports:
+                signature_payload["include_monitor_imports"] = False
+            signature = hashlib.sha256(json.dumps(signature_payload, sort_keys=True).encode()).hexdigest()
             checkpoint = self.root / "checkpoint.json"
             if checkpoint.exists():
                 self.state = self.store.read_json("checkpoint.json")
@@ -397,16 +412,18 @@ class SourceCoverageCollector:
     def scan_once(self, *, force: bool = False) -> int:
         """Wait for stable queue files; a new filename is collected even for identical bytes."""
         candidates = []
-        import_dir = self.config.monitor_agent.import_dir or (self.config.run_dir / "monitor_import_queue")
-        paths = [(path, "queue") for path in sorted((self.output_dir / "queue").glob("*"))]
-        for path in sorted(import_dir.glob("id:*src:protolens_monitor*")):
-            try:
-                receipt = json.loads((import_dir / ".processed" / path.name).read_text())
-            except (OSError, ValueError):
-                continue
-            # Replays describe executed imports, including those AFLNet discarded.
-            if isinstance(receipt, dict) and receipt.get("executed") is True:
-                paths.append((path, "monitor_import"))
+        queue_paths = _sorted_queue_paths(self.output_dir / "queue")
+        paths = [(path, "queue") for path in queue_paths]
+        if self.include_monitor_imports:
+            import_dir = self.config.monitor_agent.import_dir or (self.config.run_dir / "monitor_import_queue")
+            for path in sorted(import_dir.glob("id:*src:protolens_monitor*")):
+                try:
+                    receipt = json.loads((import_dir / ".processed" / path.name).read_text())
+                except (OSError, ValueError):
+                    continue
+                # Replays describe executed imports, including those AFLNet discarded.
+                if isinstance(receipt, dict) and receipt.get("executed") is True:
+                    paths.append((path, "monitor_import"))
         for path, origin in paths:
             if path.is_symlink() or not path.is_file() or path.name.startswith("."):
                 continue
@@ -431,26 +448,36 @@ class SourceCoverageCollector:
                 continue
             key = hashlib.sha256(identity.encode() + b"\0" + payload).hexdigest()
             if key not in self.state["cases"]:
-                candidates.append((path, payload, key, stamp, identity, origin))
+                candidates.append((path, payload, key, stamp, identity, origin, after.st_mtime))
             else:
                 self.completed_stamps[identity] = stamp
                 if origin == "monitor_import":
                     self.store.write_json(f"monitor/{path.name}.json", self.state["cases"][key])
         self._status("collecting" if candidates else "watching", pending=len(candidates))
-        for index, (path, payload, key, stamp, identity, origin) in enumerate(candidates):
+        for index, (path, payload, key, stamp, identity, origin, source_mtime) in enumerate(candidates):
             if self.stop_event.is_set() and not force:
                 break
             self._status("collecting", pending=len(candidates) - index, seed_file=path.name)
-            self.collect_case(path.name, payload, key, origin=origin)
+            self.collect_case(path.name, payload, key, origin=origin, source_mtime=source_mtime)
             self.completed_stamps[identity] = stamp
         return len(candidates)
 
-    def collect_case(self, seed_file: str, payload: bytes, key: str, *, origin: str = "queue") -> None:
+    def collect_case(
+        self,
+        seed_file: str,
+        payload: bytes,
+        key: str,
+        *,
+        origin: str = "queue",
+        source_mtime: float | None = None,
+    ) -> None:
         before = _summary(self.state["files"])
         record: dict[str, Any] = {"seed_file": seed_file, "payload_sha256": hashlib.sha256(payload).hexdigest(),
                                   "key": key, "sequence": len(self.state["history"]) + 1,
                                   "completed_at": _now(), "status": "collected", "origin": origin,
                                   "basis": "independent_gcov_replay_not_aflnet_execution"}
+        if source_mtime is not None:
+            record["source_mtime"] = round(float(source_mtime), 6)
         next_files = deepcopy(self.state["files"])
         started = time.monotonic()
         try:
@@ -554,6 +581,20 @@ class SourceCoverageCollector:
             if self.lock:
                 self.lock.close()
                 self.lock = None
+
+
+def _sorted_queue_paths(queue_dir: Path) -> list[Path]:
+    entries: list[tuple[int, str, Path]] = []
+    if not queue_dir.is_dir():
+        return []
+    for path in queue_dir.iterdir():
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            continue
+        entries.append((st.st_mtime_ns, path.name, path))
+    entries.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in entries]
 
 
 def coverage_feedback(config: ProtoLensConfig) -> dict[str, Any]:

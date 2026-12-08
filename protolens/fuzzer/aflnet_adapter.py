@@ -86,15 +86,18 @@ class AFLNetAdapter:
                 "aflnet.cmd does not contain -x; "
                 "ProtoLens wrote an audit dictionary that AFLNet will not consume."
             )
-        if seed_intents is not None:
-            schedule = self.encoder.write_seed_queue_schedule(
-                seed_manifest,
-                config.run_dir,
-                replanning_plan=_read_replanning_plan(config.run_dir / "replanning_plan.json"),
-            )
+        if config.ablation.enable_proto_schedule:
+            if seed_intents is not None:
+                schedule = self.encoder.write_seed_queue_schedule(
+                    seed_manifest,
+                    config.run_dir,
+                    replanning_plan=_read_replanning_plan(config.run_dir / "replanning_plan.json"),
+                )
+            else:
+                schedule = self.encoder.write_queue_schedule(paths, corpus_dir, config.run_dir, config.protocol)
+            schedule_tsv = str(schedule["tsv_path"])
         else:
-            schedule = self.encoder.write_queue_schedule(paths, corpus_dir, config.run_dir, config.protocol)
-        schedule_tsv = str(schedule["tsv_path"])
+            schedule_tsv = ""
         if config.monitor_agent.enabled:
             import_dir = _monitor_import_dir(config)
             import_dir.mkdir(parents=True, exist_ok=True)
@@ -103,7 +106,10 @@ class AFLNetAdapter:
         binary = _resolve_binary(command[0], working_directory, env=config.aflnet.execution_env(config.source_root))
         if binary:
             command[0] = binary
-        notes.insert(0, f"AFLNet queue schedule: {schedule_tsv}")
+        if schedule_tsv:
+            notes.insert(0, f"AFLNet queue schedule: {schedule_tsv}")
+        else:
+            notes.insert(0, "AFLNet queue schedule disabled by ablation.")
         if config.aflnet.dry_run:
             return FuzzResult(
                 mode="dry-run",
@@ -166,12 +172,18 @@ class AFLNetAdapter:
         started_at = _utc_now()
         try:
             env = config.aflnet.execution_env(config.source_root)
-            env["AFLNET_PROTO_SCHEDULE"] = _schedule_path_from_notes(prepared.notes)
+            schedule_path = _schedule_path_from_notes(prepared.notes)
+            if config.ablation.enable_proto_schedule and schedule_path:
+                env["AFLNET_PROTO_SCHEDULE"] = schedule_path
+            else:
+                env.pop("AFLNET_PROTO_SCHEDULE", None)
             import_dir = _monitor_import_dir(config)
             if config.monitor_agent.enabled:
                 import_dir.mkdir(parents=True, exist_ok=True)
                 (import_dir / ".processed").mkdir(exist_ok=True)
                 env["AFLNET_PROTOLENS_IMPORT_DIR"] = str(import_dir)
+            else:
+                env.pop("AFLNET_PROTOLENS_IMPORT_DIR", None)
             process = subprocess.Popen(
                 _parent_bound_command(command),
                 cwd=str(config.aflnet.working_directory(config.source_root)),

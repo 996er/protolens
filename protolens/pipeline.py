@@ -13,6 +13,7 @@ from protolens.agents.cross_layer_agent import CrossLayerAgent
 from protolens.agents.defender_agent import DefenderAgent
 from protolens.agents.direction_agent import DirectionGenerator
 from protolens.agents.monitor_agent import MonitorAgent
+from protolens.agents.single_agent import SingleReasoningAgent
 from protolens.fuzzer.source_coverage import SourceCoverageCollector, coverage_feedback
 from protolens.config import ProtoLensConfig
 from protolens.fsm.fsm_merger import FSMMerger
@@ -64,11 +65,7 @@ class ProtoLensPipeline:
         self.impl_builder = ImplementationFSMBuilder(self.llm_client)
         self.merger = FSMMerger(self.llm_client, config.fsm_build)
         self.direction_generator = DirectionGenerator()
-        self.agents = [
-            AttackerAgent(self.llm_client),
-            DefenderAgent(self.llm_client),
-            CrossLayerAgent(self.llm_client),
-        ]
+        self.agents = _build_reasoning_agents(config, self.llm_client)
         self.conflict_detector = ConflictDetector()
         self.path_planner = PathPlanner(config.path_calibration.max_candidates,
                                         config.path_calibration.max_depth,
@@ -277,12 +274,29 @@ class ProtoLensPipeline:
         self.stage_reuse["merge"] = False
         return unified_fsm, divergences, False
 
+    def build_impl_only_unified(self, impl_fsm: ProtocolFSM) -> tuple[ProtocolFSM, list[Divergence]]:
+        """Expose an implementation-only FSM as UnifiedFSM for w/o SpecDiff ablations."""
+        unified = ProtocolFSM.from_dict(impl_fsm.to_dict())
+        metadata = dict(unified.metadata)
+        metadata["input_initial_states"] = {"impl": impl_fsm.initial_state}
+        metadata["ablation_mode"] = "impl_only"
+        unified.metadata = metadata
+        self.store.write_json("unified_fsm.json", unified)
+        self.store.write_json("divergences.json", [])
+        return unified, []
+
     def build_fsm(
         self,
         *,
         force: bool = False,
     ) -> tuple[ProtocolFSM, ProtocolFSM, ProtocolFSM, list[Divergence]]:
         impl_fsm, _ = self.build_implementation(force=force)
+        if self.config.ablation.skip_spec_fsm:
+            self.logger.info("skipping specification FSM and merge (ablation.skip_spec_fsm=true)")
+            unified_fsm, divergences = self.build_impl_only_unified(impl_fsm)
+            self.stage_reuse["specification"] = False
+            self.stage_reuse["merge"] = False
+            return impl_fsm, impl_fsm, unified_fsm, divergences
         spec_fsm, _ = self.build_specification(force=force)
         unified_fsm, divergences, _ = self.merge_fsms(force=force)
         return spec_fsm, impl_fsm, unified_fsm, divergences
@@ -301,6 +315,10 @@ class ProtoLensPipeline:
                     "implementation checkpoint is missing, incomplete or its artifacts changed; "
                     "run build-impl (or build-fsm) before consuming default reason/fuzz inputs"
                 )
+            if self.config.ablation.skip_spec_fsm:
+                self.logger.info("using implementation-only FSM without spec/merge (ablation.skip_spec_fsm=true)")
+                impl_fsm = self._load_implementation_fsm()
+                return self.build_impl_only_unified(impl_fsm)
             self.logger.info("checking specification and merge dependencies; retaining completed implementation analysis")
             # build-impl invalidates downstream checkpoints but intentionally
             # retains files for diagnostics. Existence is not freshness.
@@ -325,20 +343,29 @@ class ProtoLensPipeline:
         return fsm, divergences, conflicts
 
     def _reasoning_fingerprint(self, fsm: ProtocolFSM, divergences: list[Divergence]) -> str:
-        return stable_fingerprint({
-            "version": "reasoning-inputs-v1", "fsm": fsm.to_dict(),
+        payload: dict[str, object] = {
+            "version": "reasoning-inputs-v1",
+            "fsm": fsm.to_dict(),
             "divergences": [asdict(item) for item in divergences],
             "llm": _llm_cache_identity(self.config),
-        })
+        }
+        ablation = self.config.ablation
+        if ablation.single_agent_mode or list(ablation.enabled_agents) != ["attacker", "defender", "cross_layer"]:
+            payload["ablation"] = {
+                "enabled_agents": list(ablation.enabled_agents),
+                "single_agent_mode": ablation.single_agent_mode,
+            }
+        return stable_fingerprint(payload)
 
     def reason(self, fsm: ProtocolFSM, divergences: list[Divergence]) -> tuple[list[str], list[ReasoningFinding], list[Conflict]]:
         fingerprint = self._reasoning_fingerprint(fsm, divergences)
         self.checkpoints.invalidate("reasoning")
         self.logger.info("running adversarial reasoning agents")
         # reason 子命令允许重复执行；清理本轮拥有的 JSONL，避免旧 finding 混入审计结果。
-        for agent in self.agents:
-            self.store.path(f"findings/{agent.name}.jsonl").unlink(missing_ok=True)
-            self.store.path(f"findings/{agent.name}.llm.jsonl").unlink(missing_ok=True)
+        agent_names = {agent.name for agent in self.agents} | {"attacker", "defender", "cross_layer", "single_agent"}
+        for agent_name in sorted(agent_names):
+            self.store.path(f"findings/{agent_name}.jsonl").unlink(missing_ok=True)
+            self.store.path(f"findings/{agent_name}.llm.jsonl").unlink(missing_ok=True)
         directions = self.direction_generator.generate(fsm, divergences)
         code_evidence = _code_evidence_from_fsm(fsm)
         self.logger.debug(
@@ -387,7 +414,16 @@ class ProtoLensPipeline:
                 )
                 for finding in unique_findings:
                     self.store.append_jsonl(f"findings/{agent.name}.jsonl", finding)
-        conflicts = self.conflict_detector.detect(divergences, findings, fsm=fsm)
+        defender_enabled = (
+            not self.config.ablation.single_agent_mode
+            and "defender" in self.config.ablation.enabled_agents
+        )
+        conflicts = self.conflict_detector.detect(
+            divergences,
+            findings,
+            fsm=fsm,
+            defender_enabled=defender_enabled,
+        )
         references = self.conflict_detector.reference_report
         self.store.write_json("conflict_reference_report.json", references)
         if references["rejected_count"]:
@@ -450,10 +486,17 @@ class ProtoLensPipeline:
                          selected=len(planned_paths), probes=calibration["probe_count"],
                          statuses=calibration["status_counts"])
         planned_paths.extend(self.cross_layer_fuzzer.synthesize_interleavings(conflicts))
-        seed_intents = self.state_aware_synthesizer.synthesize(planned_paths, conflicts, self.config.protocol, fsm=fsm)
+        seed_intents = self.state_aware_synthesizer.synthesize(
+            planned_paths,
+            conflicts,
+            self.config.protocol,
+            fsm=fsm,
+            enable_seed_families=self.config.ablation.enable_seed_families,
+        )
         directed_generation = {
             "format": "protolens.directed_generation.v1",
             "planner_version": self.path_planner.VERSION,
+            "ablation": self.config.ablation.to_json_dict(),
             "search_limits": {"max_candidates": self.path_planner.max_candidates,
                               "max_client_request_depth": self.path_planner.max_depth,
                               "max_expansions": self.path_planner.max_expansions},
@@ -885,6 +928,17 @@ class ProtoLensPipeline:
             hydrated_transitions.append(transition)
         hydrated["transitions"] = hydrated_transitions
         return ProtocolFSM.from_dict(hydrated)
+
+
+def _build_reasoning_agents(config: ProtoLensConfig, llm_client: LLMClient) -> list[object]:
+    if config.ablation.single_agent_mode:
+        return [SingleReasoningAgent(llm_client)]
+    registry = {
+        "attacker": AttackerAgent,
+        "defender": DefenderAgent,
+        "cross_layer": CrossLayerAgent,
+    }
+    return [registry[name](llm_client) for name in config.ablation.enabled_agents]
 
 
 def _code_evidence_from_fsm(fsm: ProtocolFSM) -> list[Evidence]:

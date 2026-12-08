@@ -15,7 +15,12 @@ class ConflictDetector:
         self.reference_report: dict[str, Any] = {}
 
     def detect(
-        self, divergences: list[Divergence], findings: list[ReasoningFinding], *, fsm: ProtocolFSM,
+        self,
+        divergences: list[Divergence],
+        findings: list[ReasoningFinding],
+        *,
+        fsm: ProtocolFSM,
+        defender_enabled: bool = True,
     ) -> list[Conflict]:
         resolver = FSMReferenceResolver(fsm)
         self.reference_report = {
@@ -40,8 +45,9 @@ class ConflictDetector:
         conflicts: list[Conflict] = []
         conflicts.extend(self._from_divergences(divergences, resolver))
         conflicts.extend(self._from_cross_layer(normalized_findings))
-        conflicts.extend(self._from_asr(normalized_findings))
-        conflicts.extend(self._from_unvalidated_attacker(normalized_findings))
+        if defender_enabled:
+            conflicts.extend(self._from_asr(normalized_findings))
+        conflicts.extend(self._from_unvalidated_attacker(normalized_findings, defender_enabled=defender_enabled))
         result = _dedupe_sorted(conflicts)
         self.reference_report.update(
             accepted_count=len(self.reference_report["accepted"]),
@@ -128,10 +134,34 @@ class ConflictDetector:
             )
         return conflicts
 
-    def _from_unvalidated_attacker(self, findings: list[ReasoningFinding]) -> list[Conflict]:
+    def _from_unvalidated_attacker(
+        self,
+        findings: list[ReasoningFinding],
+        *,
+        defender_enabled: bool = True,
+    ) -> list[Conflict]:
         conflicts: list[Conflict] = []
         for finding in findings:
-            if finding.agent == "attacker" and 0.5 <= finding.confidence < 0.7:
+            if finding.agent != "attacker":
+                continue
+            if not defender_enabled and finding.confidence >= 0.7:
+                conflicts.append(
+                    Conflict(
+                        kind="unvalidated_hypothesis",
+                        priority="P1",
+                        state=finding.state,
+                        transition=finding.transition,
+                        description=finding.claim,
+                        expected_path=[finding.state],
+                        fuzzing_strategy=(
+                            "Empirically verify the high-confidence attacker hypothesis "
+                            "(defender ablation disabled)."
+                        ),
+                        source_findings=[finding.id],
+                        risk_score=1.5 + finding.confidence,
+                    )
+                )
+            elif 0.5 <= finding.confidence < 0.7:
                 conflicts.append(
                     Conflict(
                         kind="unvalidated_hypothesis",

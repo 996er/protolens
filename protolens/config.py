@@ -311,6 +311,7 @@ class SourceCoverageConfig:
     http_host: str = "127.0.0.1"
     http_port: int = 0
     max_monitor_regions: int = 20
+    include_monitor_imports: bool = True
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None, base_dir: Path) -> "SourceCoverageConfig":
@@ -333,6 +334,48 @@ class SourceCoverageConfig:
 
 
 @dataclass
+class AblationConfig:
+    """Controlled ablation switches for isolating ProtoLens components."""
+
+    VALID_AGENTS = ("attacker", "defender", "cross_layer")
+
+    enabled_agents: list[str] = field(default_factory=lambda: ["attacker", "defender", "cross_layer"])
+    single_agent_mode: bool = False
+    skip_spec_fsm: bool = False
+    enable_seed_families: bool = True
+    enable_proto_schedule: bool = True
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "AblationConfig":
+        data = data or {}
+        defaults = cls()
+        raw_agents = data.get("enabled_agents", defaults.enabled_agents)
+        if not isinstance(raw_agents, list) or any(not isinstance(item, str) for item in raw_agents):
+            raise ValueError("ablation.enabled_agents must be a list of agent names")
+        enabled_agents = [item.strip().lower() for item in raw_agents]
+        for flag_name in ("single_agent_mode", "skip_spec_fsm", "enable_seed_families", "enable_proto_schedule"):
+            value = data.get(flag_name, getattr(defaults, flag_name))
+            if not isinstance(value, bool):
+                raise ValueError(f"ablation.{flag_name} must be a boolean")
+        return cls(
+            enabled_agents=enabled_agents,
+            single_agent_mode=data.get("single_agent_mode", defaults.single_agent_mode),
+            skip_spec_fsm=data.get("skip_spec_fsm", defaults.skip_spec_fsm),
+            enable_seed_families=data.get("enable_seed_families", defaults.enable_seed_families),
+            enable_proto_schedule=data.get("enable_proto_schedule", defaults.enable_proto_schedule),
+        )
+
+    def to_json_dict(self) -> dict[str, Any]:
+        return {
+            "enabled_agents": list(self.enabled_agents),
+            "single_agent_mode": self.single_agent_mode,
+            "skip_spec_fsm": self.skip_spec_fsm,
+            "enable_seed_families": self.enable_seed_families,
+            "enable_proto_schedule": self.enable_proto_schedule,
+        }
+
+
+@dataclass
 class ProtoLensConfig:
     protocol: str
     target_name: str
@@ -351,6 +394,7 @@ class ProtoLensConfig:
     fsm_build: FSMBuildConfig = field(default_factory=FSMBuildConfig)
     path_calibration: PathCalibrationConfig = field(default_factory=PathCalibrationConfig)
     source_coverage: SourceCoverageConfig = field(default_factory=SourceCoverageConfig)
+    ablation: AblationConfig = field(default_factory=AblationConfig)
     debug: bool = False
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -395,6 +439,7 @@ class ProtoLensConfig:
             fsm_build=FSMBuildConfig.from_dict(data.get("fsm_build")),
             path_calibration=PathCalibrationConfig.from_dict(data.get("path_calibration")),
             source_coverage=SourceCoverageConfig.from_dict(data.get("source_coverage"), base_dir),
+            ablation=AblationConfig.from_dict(data.get("ablation")),
             debug=bool(data.get("debug", False)),
             raw=dict(data),
         )
@@ -514,6 +559,18 @@ class ProtoLensConfig:
             raise ValueError("fsm_build.compact_fsm must be a boolean")
         if not self.fsm_build.source_extensions:
             raise ValueError("fsm_build.source_extensions must not be empty")
+        if len(set(self.ablation.enabled_agents)) != len(self.ablation.enabled_agents):
+            raise ValueError("ablation.enabled_agents must not contain duplicates")
+        invalid_agents = [
+            name for name in self.ablation.enabled_agents if name not in AblationConfig.VALID_AGENTS
+        ]
+        if invalid_agents:
+            raise ValueError(
+                f"unsupported ablation.enabled_agents: {invalid_agents!r}; "
+                f"allowed: {list(AblationConfig.VALID_AGENTS)}"
+            )
+        if not isinstance(self.source_coverage.include_monitor_imports, bool):
+            raise ValueError("source_coverage.include_monitor_imports must be a boolean")
 
     def to_json_dict(self) -> dict[str, Any]:
         return {
@@ -538,6 +595,7 @@ class ProtoLensConfig:
             "fsm_build": self.fsm_build.__dict__,
             "path_calibration": self.path_calibration.__dict__,
             "source_coverage": self.source_coverage.to_json_dict(),
+            "ablation": self.ablation.to_json_dict(),
             "debug": self.debug,
         }
 
