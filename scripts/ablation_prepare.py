@@ -4,7 +4,7 @@
 Locked 4-target suite & Docker images:
   - live555  -> live555:protolens_ds   (RTSP / TCP / session binding + CVEs)
   - lightftp -> lightftp:protolens_ds  (FTP  / TCP / auth + control/data channels)
-  - exim     -> exim:protolens         (SMTP / TCP / large industrial C + RFC extensions)
+  - exim     -> exim:protolens_ds      (SMTP / TCP / large industrial C + RFC extensions)
   - tinydtls -> tinydtls:protolens     (DTLS 1.2 / UDP / binary + crypto handshake)
 
 Key features for cost-minimal, reproducible execution:
@@ -46,7 +46,7 @@ TARGET_BENCHMARKS: dict[str, Path] = {
 TARGET_DOCKER_IMAGES: dict[str, str] = {
     "live555": "live555:protolens_ds",
     "lightftp": "lightftp:protolens_ds",
-    "exim": "exim:protolens",
+    "exim": "exim:protolens_ds",
     "tinydtls": "tinydtls:protolens",
 }
 

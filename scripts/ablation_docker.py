@@ -3,7 +3,7 @@
 
 Reads `manifest.json` produced by `scripts/ablation_prepare.py` and runs jobs inside
 their target Docker images (`live555:protolens_ds`, `lightftp:protolens_ds`,
-`exim:protolens`, `tinydtls:protolens`) with:
+`exim:protolens_ds`, `tinydtls:protolens`) with:
   - Per-slot non-overlapping `--cpuset-cpus` pinning
   - Automatic volume mount `<host_out_root>:<container_out_root>`
   - Automatic passthrough of LLM / proxy env vars or `--env-file`
