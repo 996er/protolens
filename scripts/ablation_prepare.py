@@ -1,25 +1,22 @@
 #!/usr/bin/env python3
-"""Prepare isolated configs, frozen-artifact copies, and run scripts for ProtoLens ablations.
+"""Prepare isolated Docker-ready configs and scripts for ProtoLens ablation experiments.
 
-Locked benchmark suite (4 orthogonal ProFuzzBench targets):
-  - live555  (RTSP / TCP / stateful session binding + CVEs)
-  - lightftp (FTP  / TCP / auth + control/data channels)
-  - exim     (SMTP / TCP / large industrial C codebase + RFC extensions)
-  - tinydtls (DTLS 1.2 / UDP / binary + cryptographic handshake)
+Locked 4-target suite & Docker images:
+  - live555  -> live555:protolens_ds   (RTSP / TCP / session binding + CVEs)
+  - lightftp -> lightftp:protolens_ds  (FTP  / TCP / auth + control/data channels)
+  - exim     -> exim:protolens         (SMTP / TCP / large industrial C + RFC extensions)
+  - tinydtls -> tinydtls:protolens     (DTLS 1.2 / UDP / binary + crypto handshake)
 
-Minimal ablation variants:
-  - vanilla            : Unmodified AFLNet baseline (isolated corpus/dict, no schedule/monitor)
-  - full               : Full ProtoLens (FSM + ASR + PathCalib + SeedFamilies + Schedule + Monitor + gcov)
-  - v1_naive_llm       : Same LLM budget directly generating initial AFLNet seeds (no FSM/ASR/Monitor)
-  - v2_no_spec_diff    : Impl-FSM only (ablation.skip_spec_fsm=true, no Spec-FSM/Divergence)
-  - v3_no_asr          : Pure FSM Divergence (ablation.enabled_agents=[])
-  - v4_no_calib_synth  : No PathCalibrator, no 7 Seed Family variants, no AFLNET_PROTO_SCHEDULE
-  - v5_no_monitor      : No runtime MonitorAgent (static phase only)
-  - v6_monitor_no_gcov : MonitorAgent enabled without online gcov feedback (recommended on live555 + lightftp)
-
-Optional 0-fuzz-hour offline micro-ablation variants:
-  - micro_single_agent : Unified SingleReasoningAgent vs 3-agent ASR
-  - micro_no_defender  : Attacker + CrossLayer without DefenderAgent (high-confidence attacker preserved)
+Key features for cost-minimal, reproducible execution:
+  1. Syncs the container repository via `git pull` before running any stage.
+  2. Automatically discovers and reuses each image's precomputed pre-fuzz artifacts
+     (Phase 1 FSM + Phase 2 conflicts/findings), reducing LLM cost to the minimum:
+     - vanilla / v5_no_monitor / micro_no_defender : 0 LLM calls
+     - full / v3_no_asr / v4_no_calib_synth / v6   : 0 Phase-1/2 LLM calls (Monitor only)
+     - v2_no_spec_diff                             : 0 Phase-1 calls; 1 shared Phase-2 reason per target
+     - v1_naive_llm                                : 1 shared seed batch per target (reused by all trials)
+     - micro_single_agent                          : 1 offline reason pass per target (0h fuzz)
+  3. Supports separate host output path (--out) and container mount path (--container-out).
 """
 from __future__ import annotations
 
@@ -28,7 +25,6 @@ from copy import deepcopy
 from pathlib import Path
 import json
 import shlex
-import shutil
 import stat
 import sys
 from typing import Any
@@ -37,6 +33,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts.ablation_runtime_helper import DEFAULT_PRECOMPUTED_CANDIDATES
+
 
 TARGET_BENCHMARKS: dict[str, Path] = {
     "live555": REPO_ROOT / "benchmarks" / "rtsp_live555_openai.json",
@@ -44,6 +42,19 @@ TARGET_BENCHMARKS: dict[str, Path] = {
     "exim": REPO_ROOT / "benchmarks" / "smtp_exim_openai.json",
     "tinydtls": REPO_ROOT / "benchmarks" / "dtls_tinydtls_openai.json",
 }
+
+TARGET_DOCKER_IMAGES: dict[str, str] = {
+    "live555": "live555:protolens_ds",
+    "lightftp": "lightftp:protolens_ds",
+    "exim": "exim:protolens",
+    "tinydtls": "tinydtls:protolens",
+}
+
+DEFAULT_CONTAINER_REPO_ROOT = "/home/ubuntu/protolens"
+DEFAULT_LOCAL_LLM_BASE_URL = "http://172.25.70.165:8787/v1"
+DEFAULT_LOCAL_LLM_MODEL = "qwen4-35b-a3b-ud-q8_k_xl"
+DEFAULT_LOCAL_LLM_API_KEY_ENV = "LOCAL_LLM_API_KEY"
+DEFAULT_LOCAL_LLM_TIMEOUT_SECONDS = 300
 
 CORE_ABLATION_VARIANTS = (
     "v1_naive_llm",
@@ -59,6 +70,7 @@ ALL_VARIANTS = (
     "full",
     *CORE_ABLATION_VARIANTS,
     "v6_monitor_no_gcov",
+    "v7_local_llm",
     *MICRO_VARIANTS,
 )
 
@@ -66,7 +78,6 @@ ALL_VARIANTS = (
 def _rewrite_flag_value(cmd: list[str], flag: str, new_value: str) -> tuple[list[str], str | None]:
     updated = list(cmd)
     cutoff = updated.index("--") if "--" in updated else len(updated)
-    old_value: str | None = None
     for idx in range(cutoff):
         if updated[idx] == flag and idx + 1 < cutoff:
             old_value = updated[idx + 1]
@@ -86,112 +97,24 @@ def _rewrite_target_flag_value(cmd: list[str], flag: str, new_value: str) -> tup
     return updated, None
 
 
-def hydrate_impl_fsm(impl_fsm_path: Path, evidence_table_path: Path) -> dict[str, Any]:
-    """Hydrate reference-only impl_fsm.json into a standalone unified_fsm.json for V2."""
-    artifact = json.loads(impl_fsm_path.read_text(encoding="utf-8"))
-    evidence_table = json.loads(evidence_table_path.read_text(encoding="utf-8"))
-    entries = evidence_table.get("entries", {})
-    if not isinstance(artifact, dict) or not isinstance(entries, dict):
-        raise ValueError("invalid impl_fsm.json or implementation_evidence_table.json")
-    hydrated = deepcopy(artifact)
-    transitions: list[dict[str, Any]] = []
-    for raw_transition in artifact.get("transitions", []):
-        transition = dict(raw_transition)
-        evidence_ids = transition.pop("evidence_ids", None)
-        if isinstance(evidence_ids, list) and evidence_ids:
-            transition["evidence"] = [entries[str(eid)] for eid in evidence_ids if str(eid) in entries]
-        transitions.append(transition)
-    hydrated["transitions"] = transitions
-    metadata = dict(hydrated.get("metadata", {}))
-    metadata["input_initial_states"] = {"impl": hydrated.get("initial_state", "START")}
-    metadata["ablation_mode"] = "impl_only"
-    metadata.pop("evidence_storage", None)
-    hydrated["metadata"] = metadata
-    return hydrated
-
-
-def _copy_clean_corpus(src_dir: Path, dst_dir: Path) -> bool:
-    if not src_dir.is_dir():
-        return False
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    for item in sorted(src_dir.iterdir()):
-        if not item.is_file() or item.name.startswith("."):
-            continue
-        # Strip any prior ProtoLens-generated files to avoid cross-variant contamination.
-        if item.name.startswith("id_") and item.name.endswith(".raw"):
-            continue
-        shutil.copy2(item, dst_dir / item.name)
-    return True
-
-
-def _copy_clean_dict(src_file: Path, dst_file: Path) -> bool:
-    if not src_file.is_file():
-        return False
-    dst_file.parent.mkdir(parents=True, exist_ok=True)
-    lines = [
-        line
-        for line in src_file.read_text(encoding="utf-8", errors="replace").splitlines()
-        if not line.lstrip().startswith("protolens_tok_")
-    ]
-    dst_file.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-    return True
-
-
-def _seed_frozen_artifacts(variant: str, frozen_dir: Path | None, run_dir: Path) -> dict[str, Any]:
-    info: dict[str, Any] = {"frozen_source": str(frozen_dir) if frozen_dir else None, "mode": "none", "files": []}
-    if frozen_dir is None or not frozen_dir.is_dir():
-        return info
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    if variant == "v2_no_spec_diff":
-        impl_fsm = frozen_dir / "impl_fsm.json"
-        evidence_table = frozen_dir / "implementation_evidence_table.json"
-        if impl_fsm.is_file() and evidence_table.is_file():
-            hydrated = hydrate_impl_fsm(impl_fsm, evidence_table)
-            (run_dir / "unified_fsm.json").write_text(
-                json.dumps(hydrated, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
-            (run_dir / "divergences.json").write_text("[]\n", encoding="utf-8")
-            info["mode"] = "frozen_impl_fsm"
-            info["files"] = ["unified_fsm.json", "divergences.json"]
-        return info
-
-    if variant in {"v3_no_asr", "micro_single_agent", "micro_no_defender"}:
-        needed = ("unified_fsm.json", "divergences.json")
-        if all((frozen_dir / name).is_file() for name in needed):
-            for name in needed:
-                shutil.copy2(frozen_dir / name, run_dir / name)
-            info["mode"] = "frozen_unified_fsm"
-            info["files"] = list(needed)
-        return info
-
-    if variant in {"v4_no_calib_synth", "v5_no_monitor", "v6_monitor_no_gcov"}:
-        needed = ("unified_fsm.json", "divergences.json", "conflicts.json")
-        if all((frozen_dir / name).is_file() for name in needed):
-            for name in needed:
-                shutil.copy2(frozen_dir / name, run_dir / name)
-            info["mode"] = "frozen_conflicts"
-            info["files"] = list(needed)
-        return info
-
-    return info
-
-
 def build_variant_config(
     base_data: dict[str, Any],
     *,
     target: str,
     variant: str,
-    trial_dir: Path,
+    container_trial_dir: Path,
     duration_seconds: int,
     disable_http: bool = True,
+    local_llm_base_url: str = DEFAULT_LOCAL_LLM_BASE_URL,
+    local_llm_model: str = DEFAULT_LOCAL_LLM_MODEL,
+    local_llm_api_key_env: str = DEFAULT_LOCAL_LLM_API_KEY_ENV,
+    local_llm_timeout_seconds: int = DEFAULT_LOCAL_LLM_TIMEOUT_SECONDS,
 ) -> tuple[dict[str, Any], dict[str, str | None]]:
     cfg = deepcopy(base_data)
-    run_dir = trial_dir / "run"
+    run_dir = container_trial_dir / "run"
     output_dir = run_dir / "output"
-    corpus_dir = trial_dir / "corpus"
-    dict_copy = trial_dir / "protocol.dict"
+    corpus_dir = container_trial_dir / "corpus"
+    dict_copy = container_trial_dir / "protocol.dict"
 
     cfg["target_name"] = f"{base_data.get('target_name', target)}-{variant}"
     cfg["run_dir"] = str(run_dir)
@@ -204,8 +127,8 @@ def build_variant_config(
     cmd, orig_corpus = _rewrite_flag_value(cmd, "-i", str(corpus_dir))
     cmd, orig_output = _rewrite_flag_value(cmd, "-o", str(output_dir))
     cmd, orig_dict = _rewrite_flag_value(cmd, "-x", str(dict_copy))
-    # Isolate Exim PID files when running multiple variants/trials.
-    cmd, _ = _rewrite_target_flag_value(cmd, "-oP", str(trial_dir / "exim.pid"))
+    # Isolate Exim PID files per trial.
+    cmd, _ = _rewrite_target_flag_value(cmd, "-oP", str(container_trial_dir / "exim.pid"))
     aflnet["cmd"] = cmd
 
     source_cov = cfg.setdefault("source_coverage", {})
@@ -213,7 +136,7 @@ def build_variant_config(
         source_cov["http_port"] = 0
     cov_cmd = list(source_cov.get("target_cmd", []))
     if cov_cmd:
-        cov_cmd, _ = _rewrite_target_flag_value(cov_cmd, "-oP", str(trial_dir / "exim-coverage.pid"))
+        cov_cmd, _ = _rewrite_target_flag_value(cov_cmd, "-oP", str(container_trial_dir / "exim-coverage.pid"))
         source_cov["target_cmd"] = cov_cmd
 
     path_calib = cfg.setdefault(
@@ -255,13 +178,7 @@ def build_variant_config(
         path_calib["enabled"] = True
         monitor["enabled"] = True
         source_cov["enabled"] = True
-    elif variant == "vanilla":
-        path_calib["enabled"] = False
-        monitor["enabled"] = False
-        source_cov["enabled"] = False
-        ablation["enable_seed_families"] = False
-        ablation["enable_proto_schedule"] = False
-    elif variant == "v1_naive_llm":
+    elif variant in {"vanilla", "v1_naive_llm"}:
         path_calib["enabled"] = False
         monitor["enabled"] = False
         source_cov["enabled"] = False
@@ -291,6 +208,25 @@ def build_variant_config(
         path_calib["enabled"] = True
         monitor["enabled"] = True
         source_cov["enabled"] = False
+    elif variant == "v7_local_llm":
+        path_calib["enabled"] = True
+        monitor["enabled"] = True
+        source_cov["enabled"] = True
+        llm_cfg = deepcopy(cfg.get("llm", {}))
+        llm_cfg.update(
+            {
+                "provider": "openai-compatible",
+                "base_url": local_llm_base_url,
+                "model": local_llm_model,
+                "api_key_env": local_llm_api_key_env,
+                "temperature": 0.0,
+                "timeout_seconds": int(local_llm_timeout_seconds),
+                "response_format": "json_object",
+                "max_tokens": int(llm_cfg.get("max_tokens", 24000)),
+                "retries": max(3, int(llm_cfg.get("retries", 2))),
+            }
+        )
+        cfg["llm"] = llm_cfg
     elif variant == "micro_single_agent":
         path_calib["enabled"] = False
         monitor["enabled"] = False
@@ -305,7 +241,7 @@ def build_variant_config(
         raise ValueError(f"unsupported ablation variant: {variant}")
 
     cfg["ablation"] = ablation
-    orig_paths = {
+    paths = {
         "orig_corpus": orig_corpus,
         "orig_output": orig_output,
         "orig_dict": orig_dict,
@@ -314,121 +250,195 @@ def build_variant_config(
         "dict_path": str(dict_copy) if orig_dict else None,
         "run_dir": str(run_dir),
     }
-    return cfg, orig_paths
+    return cfg, paths
+
+
+def _git_sync_block(git_pull: bool, git_branch: str | None) -> list[str]:
+    default_flag = "1" if git_pull else "0"
+    branch_expr = shlex.quote(git_branch) if git_branch else '""'
+    return [
+        f'PROTOLENS_GIT_SYNC="${{PROTOLENS_GIT_SYNC:-{default_flag}}}"',
+        f'PROTOLENS_GIT_BRANCH="${{PROTOLENS_GIT_BRANCH:-{branch_expr}}}"',
+        'if [ "${PROTOLENS_GIT_SYNC}" = "1" ] && [ -d "${REPO_ROOT}/.git" ]; then',
+        '  echo "[protolens-ablation] syncing repository in ${REPO_ROOT} via git pull..."',
+        '  if [ -n "${PROTOLENS_GIT_BRANCH}" ]; then',
+        '    git -C "${REPO_ROOT}" fetch origin "${PROTOLENS_GIT_BRANCH}"',
+        '    git -C "${REPO_ROOT}" checkout "${PROTOLENS_GIT_BRANCH}"',
+        '    git -C "${REPO_ROOT}" pull --ff-only origin "${PROTOLENS_GIT_BRANCH}"',
+        "  else",
+        '    git -C "${REPO_ROOT}" pull --ff-only',
+        "  fi",
+        "fi",
+        'GIT_HEAD="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"',
+    ]
+
+
+def _render_sync_helper_cmd(
+    *,
+    target: str,
+    protocol: str,
+    variant: str,
+    paths: dict[str, str | None],
+    shared_dir: str | None,
+    explicit_precomputed: str | None,
+    candidates: list[str],
+    allow_missing_precomputed: bool,
+    state_out_expr: str,
+) -> str:
+    parts = [
+        'python3 "${REPO_ROOT}/scripts/ablation_runtime_helper.py" sync',
+        f"--target {shlex.quote(target)}",
+        f"--protocol {shlex.quote(protocol)}",
+        f"--variant {shlex.quote(variant)}",
+        '--run-dir "${RUN_DIR}"',
+        '--corpus-dir "${CORPUS_DIR}"',
+        f"--state-out {state_out_expr}",
+    ]
+    if paths["orig_corpus"]:
+        parts.append(f"--orig-corpus {shlex.quote(paths['orig_corpus'])}")
+    if paths["orig_dict"] and paths["dict_path"]:
+        parts.append(f"--orig-dict {shlex.quote(paths['orig_dict'])}")
+        parts.append(f"--dict-copy {shlex.quote(paths['dict_path'])}")
+    if shared_dir:
+        parts.append(f"--shared-dir {shlex.quote(shared_dir)}")
+    if explicit_precomputed:
+        parts.append(f"--precomputed-dir {shlex.quote(explicit_precomputed)}")
+    for cand in candidates:
+        parts.append(f"--candidate-dir {shlex.quote(cand)}")
+    if allow_missing_precomputed:
+        parts.append("--allow-missing-precomputed")
+    return " \\\n  ".join(parts)
 
 
 def _render_run_script(
     *,
+    target: str,
+    protocol: str,
     variant: str,
-    config_path: Path,
+    container_config_path: Path,
     cfg: dict[str, Any],
     paths: dict[str, str | None],
-    frozen_info: dict[str, Any],
-    repo_root: Path,
+    shared_dir: str | None,
+    explicit_precomputed: str | None,
+    candidates: list[str],
+    repo_root: str,
+    git_pull: bool,
+    git_branch: str | None,
     duration_seconds: int,
     naive_target_seeds: int,
-    full_seed_manifest: Path | None,
+    allow_missing_precomputed: bool,
 ) -> str:
     lines = [
         "#!/usr/bin/env bash",
         "set -euo pipefail",
         f'REPO_ROOT="${{PROTOLENS_REPO_ROOT:-{repo_root}}}"',
-        f'CONFIG_PATH={shlex.quote(str(config_path))}',
+        f'CONFIG_PATH={shlex.quote(str(container_config_path))}',
         f'RUN_DIR={shlex.quote(str(paths["run_dir"]))}',
         f'CORPUS_DIR={shlex.quote(str(paths["corpus_dir"]))}',
         f'OUTPUT_DIR={shlex.quote(str(paths["output_dir"]))}',
         'export PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}"',
         'mkdir -p "${RUN_DIR}" "${CORPUS_DIR}"',
         "",
-        "# Ensure clean, isolated copies of baseline corpus and dictionary before starting.",
-    ]
-    if paths["orig_corpus"]:
-        lines.extend([
-            f'ORIG_CORPUS={shlex.quote(paths["orig_corpus"])}',
-            'if [ -d "${ORIG_CORPUS}" ] && [ -z "$(ls -A "${CORPUS_DIR}" 2>/dev/null)" ]; then',
-            '  for f in "${ORIG_CORPUS}"/*; do',
-            '    [ -f "$f" ] || continue',
-            '    base="$(basename "$f")"',
-            '    case "$base" in .*|id_*.raw) continue ;; esac',
-            '    cp -p "$f" "${CORPUS_DIR}/${base}"',
-            "  done",
-            "fi",
-        ])
-    if paths["orig_dict"] and paths["dict_path"]:
-        lines.extend([
-            f'ORIG_DICT={shlex.quote(paths["orig_dict"])}',
-            f'DICT_COPY={shlex.quote(paths["dict_path"])}',
-            'if [ -f "${ORIG_DICT}" ] && [ ! -f "${DICT_COPY}" ]; then',
-            '  grep -vE "^[[:space:]]*protolens_tok_" "${ORIG_DICT}" > "${DICT_COPY}" || true',
-            "fi",
-        ])
-
-    lines.extend([
+        *_git_sync_block(git_pull, git_branch),
+        "",
+        'SYNC_STATE="${RUN_DIR}/ablation_sync_state.json"',
+        _render_sync_helper_cmd(
+            target=target,
+            protocol=protocol,
+            variant=variant,
+            paths=paths,
+            shared_dir=shared_dir,
+            explicit_precomputed=explicit_precomputed,
+            candidates=candidates,
+            allow_missing_precomputed=allow_missing_precomputed,
+            state_out_expr='"${SYNC_STATE}"',
+        ),
+        'READY_STAGE="$(python3 -c \'import json,sys; print(json.load(open(sys.argv[1]))["ready_stage"])\' "${SYNC_STATE}")"',
+        'PRECOMPUTED_DIR="$(python3 -c \'import json,sys; print(json.load(open(sys.argv[1])).get("precomputed_dir") or "")\' "${SYNC_STATE}")"',
+        'SEED_MATCH_MANIFEST="$(python3 -c \'import json,sys; print(json.load(open(sys.argv[1])).get("seed_manifest_for_match") or "")\' "${SYNC_STATE}")"',
         "",
         'STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"',
         'START_EPOCH="$(date +%s)"',
-    ])
+        "EXIT_CODE=0",
+    ]
 
     if variant in {"vanilla", "v1_naive_llm"}:
         if variant == "v1_naive_llm":
-            match_arg = (
-                f' --match-full-manifest {shlex.quote(str(full_seed_manifest))}'
-                if full_seed_manifest is not None
-                else ""
-            )
-            lines.append(
-                f'python3 "${{REPO_ROOT}}/scripts/naive_llm_seed_gen.py" '
+            lines.extend([
+                'if [ "${READY_STAGE}" = "needs_naive_seed_gen" ]; then',
+                '  MATCH_ARGS=()',
+                '  if [ -n "${SEED_MATCH_MANIFEST}" ] && [ -f "${SEED_MATCH_MANIFEST}" ]; then',
+                '    MATCH_ARGS=(--match-full-manifest "${SEED_MATCH_MANIFEST}")',
+                "  fi",
+                f'  python3 "${{REPO_ROOT}}/scripts/naive_llm_seed_gen.py" '
                 f'--config "${{CONFIG_PATH}}" --corpus-dir "${{CORPUS_DIR}}" '
-                f'--target-seeds {int(naive_target_seeds)}{match_arg}'
-            )
+                f'--target-seeds {int(naive_target_seeds)} ${{MATCH_ARGS[@]+"${{MATCH_ARGS[@]}}"}}',
+            ])
+            if shared_dir:
+                lines.append(
+                    f'  python3 "${{REPO_ROOT}}/scripts/ablation_runtime_helper.py" save-shared '
+                    f'--variant v1_naive_llm --run-dir "${{RUN_DIR}}" --corpus-dir "${{CORPUS_DIR}}" '
+                    f'--shared-dir {shlex.quote(shared_dir)}'
+                )
+            lines.append("fi")
+
         cwd = cfg.get("aflnet", {}).get("cwd") or cfg.get("source_root") or "."
         env_exports = [
-            f'export {k}={shlex.quote(str(v))}'
+            f"export {k}={shlex.quote(str(v))}"
             for k, v in (cfg.get("aflnet", {}).get("env") or {}).items()
         ]
+        cmd_str = " ".join(shlex.quote(part) for part in cfg["aflnet"]["cmd"])
         lines.extend([
             "unset AFLNET_PROTO_SCHEDULE AFLNET_PROTOLENS_IMPORT_DIR",
             *env_exports,
             f"cd {shlex.quote(str(cwd))}",
             "set +e",
-        ])
-        cmd_str = " ".join(shlex.quote(part) for part in cfg["aflnet"]["cmd"])
-        if duration_seconds > 0:
-            lines.append(f"timeout --signal=SIGTERM --kill-after=15s {int(duration_seconds)}s {cmd_str}")
-        else:
-            lines.append(cmd_str)
-        lines.extend([
+            (
+                f"timeout --signal=SIGTERM --kill-after=15s {int(duration_seconds)}s {cmd_str}"
+                if duration_seconds > 0
+                else cmd_str
+            ),
             "EXIT_CODE=$?",
             "set -e",
         ])
     elif variant in MICRO_VARIANTS:
         lines.extend([
-            'python3 -m protolens.main reason --config "${CONFIG_PATH}" '
+            'if [ "${READY_STAGE}" = "micro_complete_zero_llm" ]; then',
+            '  echo "[protolens-ablation] reused precomputed findings (0 LLM calls)"',
+            "else",
+            '  python3 -m protolens.main reason --config "${CONFIG_PATH}" '
             '--fsm "${RUN_DIR}/unified_fsm.json" --divergences "${RUN_DIR}/divergences.json"',
-            "EXIT_CODE=$?",
-        ])
-    elif frozen_info.get("mode") == "frozen_conflicts":
-        lines.extend([
-            'python3 -m protolens.main fuzz --config "${CONFIG_PATH}" '
-            '--fsm "${RUN_DIR}/unified_fsm.json" '
-            '--divergences "${RUN_DIR}/divergences.json" '
-            '--conflicts "${RUN_DIR}/conflicts.json"',
-            "EXIT_CODE=$?",
-        ])
-    elif frozen_info.get("mode") in {"frozen_unified_fsm", "frozen_impl_fsm"}:
-        lines.extend([
-            'python3 -m protolens.main reason --config "${CONFIG_PATH}" '
-            '--fsm "${RUN_DIR}/unified_fsm.json" --divergences "${RUN_DIR}/divergences.json"',
-            'python3 -m protolens.main fuzz --config "${CONFIG_PATH}" '
-            '--fsm "${RUN_DIR}/unified_fsm.json" '
-            '--divergences "${RUN_DIR}/divergences.json" '
-            '--conflicts "${RUN_DIR}/conflicts.json"',
-            "EXIT_CODE=$?",
+            "  EXIT_CODE=$?",
+            "fi",
         ])
     else:
         lines.extend([
-            'python3 -m protolens.main run --config "${CONFIG_PATH}"',
-            "EXIT_CODE=$?",
+            'if [ "${READY_STAGE}" = "fuzz_ready" ]; then',
+            '  python3 -m protolens.main fuzz --config "${CONFIG_PATH}" '
+            '--fsm "${RUN_DIR}/unified_fsm.json" '
+            '--divergences "${RUN_DIR}/divergences.json" '
+            '--conflicts "${RUN_DIR}/conflicts.json"',
+            "  EXIT_CODE=$?",
+            'elif [ "${READY_STAGE}" = "reason_then_fuzz" ]; then',
+            '  python3 -m protolens.main reason --config "${CONFIG_PATH}" '
+            '--fsm "${RUN_DIR}/unified_fsm.json" --divergences "${RUN_DIR}/divergences.json"',
+        ])
+        if variant in {"v2_no_spec_diff", "v7_local_llm"} and shared_dir:
+            lines.append(
+                f'  python3 "${{REPO_ROOT}}/scripts/ablation_runtime_helper.py" save-shared '
+                f'--variant {shlex.quote(variant)} --run-dir "${{RUN_DIR}}" --corpus-dir "${{CORPUS_DIR}}" '
+                f'--shared-dir {shlex.quote(shared_dir)}'
+            )
+        lines.extend([
+            '  python3 -m protolens.main fuzz --config "${CONFIG_PATH}" '
+            '--fsm "${RUN_DIR}/unified_fsm.json" '
+            '--divergences "${RUN_DIR}/divergences.json" '
+            '--conflicts "${RUN_DIR}/conflicts.json"',
+            "  EXIT_CODE=$?",
+            "else",
+            '  python3 -m protolens.main run --config "${CONFIG_PATH}"',
+            "  EXIT_CODE=$?",
+            "fi",
         ])
 
     lines.extend([
@@ -436,7 +446,11 @@ def _render_run_script(
         'END_EPOCH="$(date +%s)"',
         'cat > "${RUN_DIR}/campaign_meta.json" <<EOF',
         "{",
+        f'  "target": "{target}",',
         f'  "variant": "{variant}",',
+        '  "git_head": "${GIT_HEAD}",',
+        '  "precomputed_dir": "${PRECOMPUTED_DIR}",',
+        '  "ready_stage": "${READY_STAGE}",',
         '  "started_at": "${STARTED_AT}",',
         '  "completed_at": "${COMPLETED_AT}",',
         '  "start_epoch": ${START_EPOCH},',
@@ -450,14 +464,154 @@ def _render_run_script(
     return "\n".join(lines)
 
 
-def _render_eval_coverage_script(config_path: Path, output_dir: str, repo_root: Path) -> str:
+def _render_prepare_shared_script(
+    *,
+    target: str,
+    protocol: str,
+    container_target_dir: Path,
+    v1_config: Path | None,
+    v2_config: Path | None,
+    v7_config: Path | None,
+    micro_scripts: list[Path],
+    orig_corpus: str | None,
+    explicit_precomputed: str | None,
+    candidates: list[str],
+    repo_root: str,
+    git_pull: bool,
+    git_branch: str | None,
+    naive_target_seeds: int,
+    allow_missing_precomputed: bool,
+) -> str:
+    """Warm per-target V1/V2/V7 shared caches (1 LLM pass per target) & run offline micro-ablations."""
+    shared_root = container_target_dir / "shared"
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        f'REPO_ROOT="${{PROTOLENS_REPO_ROOT:-{repo_root}}}"',
+        'export PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}"',
+        "",
+        *_git_sync_block(git_pull, git_branch),
+        "",
+        f'echo "[protolens-ablation] warming shared V1/V2/V7 caches for target={target}..."',
+    ]
+
+    if v1_config is not None:
+        v1_shared = shared_root / "v1_naive_llm"
+        v1_tmp_run = v1_shared / "_warm_run"
+        v1_tmp_corpus = v1_shared / "_warm_corpus"
+        lines.extend([
+            f'if [ ! -f {shlex.quote(str(v1_shared / "naive_llm_manifest.json"))} ]; then',
+            f'  RUN_DIR={shlex.quote(str(v1_tmp_run))}',
+            f'  CORPUS_DIR={shlex.quote(str(v1_tmp_corpus))}',
+            '  mkdir -p "${RUN_DIR}" "${CORPUS_DIR}"',
+            '  SYNC_STATE="${RUN_DIR}/sync_state.json"',
+            "  " + _render_sync_helper_cmd(
+                target=target,
+                protocol=protocol,
+                variant="v1_naive_llm",
+                paths={"orig_corpus": orig_corpus, "orig_dict": None, "dict_path": None},
+                shared_dir=str(v1_shared),
+                explicit_precomputed=explicit_precomputed,
+                candidates=candidates,
+                allow_missing_precomputed=allow_missing_precomputed,
+                state_out_expr='"${SYNC_STATE}"',
+            ).replace("\n", "\n  "),
+            '  SEED_MATCH_MANIFEST="$(python3 -c \'import json,sys; print(json.load(open(sys.argv[1])).get("seed_manifest_for_match") or "")\' "${SYNC_STATE}")"',
+            '  MATCH_ARGS=()',
+            '  if [ -n "${SEED_MATCH_MANIFEST}" ] && [ -f "${SEED_MATCH_MANIFEST}" ]; then',
+            '    MATCH_ARGS=(--match-full-manifest "${SEED_MATCH_MANIFEST}")',
+            "  fi",
+            f'  python3 "${{REPO_ROOT}}/scripts/naive_llm_seed_gen.py" '
+            f'--config {shlex.quote(str(v1_config))} --corpus-dir "${{CORPUS_DIR}}" '
+            f'--target-seeds {int(naive_target_seeds)} ${{MATCH_ARGS[@]+"${{MATCH_ARGS[@]}}"}}',
+            f'  python3 "${{REPO_ROOT}}/scripts/ablation_runtime_helper.py" save-shared '
+            f'--variant v1_naive_llm --run-dir {shlex.quote(str(v1_config.parent / "run"))} '
+            f'--corpus-dir "${{CORPUS_DIR}}" --shared-dir {shlex.quote(str(v1_shared))}',
+            "fi",
+        ])
+
+    if v2_config is not None:
+        v2_shared = shared_root / "v2_no_spec_diff"
+        v2_run = v2_config.parent / "run"
+        v2_corpus = v2_config.parent / "corpus"
+        lines.extend([
+            f'if [ ! -f {shlex.quote(str(v2_shared / "conflicts.json"))} ]; then',
+            f'  RUN_DIR={shlex.quote(str(v2_run))}',
+            f'  CORPUS_DIR={shlex.quote(str(v2_corpus))}',
+            '  mkdir -p "${RUN_DIR}" "${CORPUS_DIR}"',
+            '  SYNC_STATE="${RUN_DIR}/sync_state.json"',
+            "  " + _render_sync_helper_cmd(
+                target=target,
+                protocol=protocol,
+                variant="v2_no_spec_diff",
+                paths={"orig_corpus": orig_corpus, "orig_dict": None, "dict_path": None},
+                shared_dir=str(v2_shared),
+                explicit_precomputed=explicit_precomputed,
+                candidates=candidates,
+                allow_missing_precomputed=allow_missing_precomputed,
+                state_out_expr='"${SYNC_STATE}"',
+            ).replace("\n", "\n  "),
+            f'  python3 -m protolens.main reason --config {shlex.quote(str(v2_config))} '
+            '--fsm "${RUN_DIR}/unified_fsm.json" --divergences "${RUN_DIR}/divergences.json"',
+            f'  python3 "${{REPO_ROOT}}/scripts/ablation_runtime_helper.py" save-shared '
+            f'--variant v2_no_spec_diff --run-dir "${{RUN_DIR}}" --corpus-dir "${{CORPUS_DIR}}" '
+            f'--shared-dir {shlex.quote(str(v2_shared))}',
+            "fi",
+        ])
+
+    if v7_config is not None:
+        v7_shared = shared_root / "v7_local_llm"
+        v7_run = v7_config.parent / "run"
+        v7_corpus = v7_config.parent / "corpus"
+        lines.extend([
+            f'if [ ! -f {shlex.quote(str(v7_shared / "conflicts.json"))} ]; then',
+            f'  RUN_DIR={shlex.quote(str(v7_run))}',
+            f'  CORPUS_DIR={shlex.quote(str(v7_corpus))}',
+            '  mkdir -p "${RUN_DIR}" "${CORPUS_DIR}"',
+            '  SYNC_STATE="${RUN_DIR}/sync_state.json"',
+            "  " + _render_sync_helper_cmd(
+                target=target,
+                protocol=protocol,
+                variant="v7_local_llm",
+                paths={"orig_corpus": orig_corpus, "orig_dict": None, "dict_path": None},
+                shared_dir=str(v7_shared),
+                explicit_precomputed=explicit_precomputed,
+                candidates=candidates,
+                allow_missing_precomputed=allow_missing_precomputed,
+                state_out_expr='"${SYNC_STATE}"',
+            ).replace("\n", "\n  "),
+            f'  python3 -m protolens.main reason --config {shlex.quote(str(v7_config))} '
+            '--fsm "${RUN_DIR}/unified_fsm.json" --divergences "${RUN_DIR}/divergences.json"',
+            f'  python3 "${{REPO_ROOT}}/scripts/ablation_runtime_helper.py" save-shared '
+            f'--variant v7_local_llm --run-dir "${{RUN_DIR}}" --corpus-dir "${{CORPUS_DIR}}" '
+            f'--shared-dir {shlex.quote(str(v7_shared))}',
+            "fi",
+        ])
+
+    for mscript in micro_scripts:
+        lines.append(f'PROTOLENS_GIT_SYNC=0 bash {shlex.quote(str(mscript))}')
+
+    lines.append(f'echo "[protolens-ablation] shared preparation done for {target}."')
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _render_eval_coverage_script(
+    *,
+    container_config_path: Path,
+    container_output_dir: str,
+    repo_root: str,
+    git_pull: bool,
+    git_branch: str | None,
+) -> str:
     return "\n".join([
         "#!/usr/bin/env bash",
         "set -euo pipefail",
         f'REPO_ROOT="${{PROTOLENS_REPO_ROOT:-{repo_root}}}"',
         'export PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}"',
-        f'python3 -m protolens.main coverage --config {shlex.quote(str(config_path))} '
-        f'--output-dir {shlex.quote(output_dir)} --once --queue-only',
+        *_git_sync_block(git_pull, git_branch),
+        f'python3 -m protolens.main coverage --config {shlex.quote(str(container_config_path))} '
+        f'--output-dir {shlex.quote(container_output_dir)} --once --queue-only',
         "",
     ])
 
@@ -475,23 +629,41 @@ def prepare_ablation_suite(
     preset: str,
     trials: int,
     duration_seconds: int,
-    frozen_dirs: dict[str, Path],
+    precomputed_dirs: dict[str, str],
     benchmark_overrides: dict[str, Path],
+    docker_image_overrides: dict[str, str] | None = None,
     include_micro: bool = False,
+    include_local_llm: bool = False,
+    local_llm_base_url: str = DEFAULT_LOCAL_LLM_BASE_URL,
+    local_llm_model: str = DEFAULT_LOCAL_LLM_MODEL,
+    local_llm_api_key_env: str = DEFAULT_LOCAL_LLM_API_KEY_ENV,
+    local_llm_timeout_seconds: int = DEFAULT_LOCAL_LLM_TIMEOUT_SECONDS,
     naive_target_seeds: int = 24,
-    copy_existing_inputs: bool = True,
-    repo_root: Path | None = None,
+    container_out_root: Path | None = None,
+    repo_root: str = DEFAULT_CONTAINER_REPO_ROOT,
+    git_pull: bool = True,
+    git_branch: str | None = None,
+    allow_missing_precomputed: bool = False,
 ) -> dict[str, Any]:
-    out_root = out_root.expanduser().resolve()
-    out_root.mkdir(parents=True, exist_ok=True)
-    effective_repo_root = (repo_root or REPO_ROOT).expanduser().resolve()
+    host_out = out_root.expanduser().resolve()
+    host_out.mkdir(parents=True, exist_ok=True)
+    container_out = (container_out_root or host_out).expanduser()
+    image_overrides = docker_image_overrides or {}
+
     jobs: list[dict[str, Any]] = []
+    target_summaries: dict[str, dict[str, Any]] = {}
 
     for target in targets:
         bench_path = benchmark_overrides.get(target) or TARGET_BENCHMARKS.get(target)
         if bench_path is None or not bench_path.is_file():
             raise ValueError(f"benchmark JSON not found for target {target!r}: {bench_path}")
         base_data = json.loads(bench_path.read_text(encoding="utf-8"))
+        docker_image = image_overrides.get(target) or TARGET_DOCKER_IMAGES.get(target, f"{target}:protolens")
+        explicit_precomputed = precomputed_dirs.get(target)
+        candidates = list(DEFAULT_PRECOMPUTED_CANDIDATES.get(target, []))
+        base_run_dir = str(base_data.get("run_dir", "")).strip()
+        if base_run_dir and base_run_dir not in candidates:
+            candidates.insert(0, base_run_dir)
 
         if variants is not None:
             target_variants = list(variants)
@@ -506,106 +678,185 @@ def prepare_ablation_suite(
         else:
             target_variants = ["vanilla", "full", *CORE_ABLATION_VARIANTS, "v6_monitor_no_gcov"]
 
+        if include_local_llm and "v7_local_llm" not in target_variants:
+            target_variants.append("v7_local_llm")
         if include_micro:
             for mv in MICRO_VARIANTS:
                 if mv not in target_variants:
                     target_variants.append(mv)
 
-        frozen_dir = frozen_dirs.get(target)
-        full_seed_manifest = (frozen_dir / "seed_manifest.json") if frozen_dir else None
+        host_target_dir = host_out / target
+        container_target_dir = container_out / target
+        host_target_dir.mkdir(parents=True, exist_ok=True)
+
+        v1_first_cfg: Path | None = None
+        v2_first_cfg: Path | None = None
+        v7_first_cfg: Path | None = None
+        micro_container_scripts: list[Path] = []
+        orig_corpus_for_target: str | None = None
 
         for variant in target_variants:
             variant_trials = 1 if variant in MICRO_VARIANTS else trials
+            shared_dir_str: str | None = None
+            if variant in {"v1_naive_llm", "v2_no_spec_diff", "v7_local_llm"}:
+                shared_dir_str = str(container_target_dir / "shared" / variant)
+
             for trial_idx in range(1, variant_trials + 1):
-                trial_dir = out_root / target / variant / f"trial_{trial_idx:02d}"
-                trial_dir.mkdir(parents=True, exist_ok=True)
+                host_trial_dir = host_target_dir / variant / f"trial_{trial_idx:02d}"
+                container_trial_dir = container_target_dir / variant / f"trial_{trial_idx:02d}"
+                host_trial_dir.mkdir(parents=True, exist_ok=True)
+                (host_trial_dir / "run").mkdir(parents=True, exist_ok=True)
+
                 cfg, paths = build_variant_config(
                     base_data,
                     target=target,
                     variant=variant,
-                    trial_dir=trial_dir,
+                    container_trial_dir=container_trial_dir,
                     duration_seconds=duration_seconds,
+                    local_llm_base_url=local_llm_base_url,
+                    local_llm_model=local_llm_model,
+                    local_llm_api_key_env=local_llm_api_key_env,
+                    local_llm_timeout_seconds=local_llm_timeout_seconds,
                 )
-                run_dir = Path(paths["run_dir"])  # type: ignore[arg-type]
-                run_dir.mkdir(parents=True, exist_ok=True)
+                if orig_corpus_for_target is None and paths["orig_corpus"]:
+                    orig_corpus_for_target = paths["orig_corpus"]
 
-                copied_corpus = False
-                copied_dict = False
-                if copy_existing_inputs:
-                    if paths["orig_corpus"]:
-                        copied_corpus = _copy_clean_corpus(Path(paths["orig_corpus"]), Path(paths["corpus_dir"]))  # type: ignore[arg-type]
-                    if paths["orig_dict"] and paths["dict_path"]:
-                        copied_dict = _copy_clean_dict(Path(paths["orig_dict"]), Path(paths["dict_path"]))
-
-                frozen_info = _seed_frozen_artifacts(variant, frozen_dir, run_dir)
-                config_path = trial_dir / "config.json"
-                config_path.write_text(
+                host_cfg_path = host_trial_dir / "config.json"
+                container_cfg_path = container_trial_dir / "config.json"
+                host_cfg_path.write_text(
                     json.dumps(cfg, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
                     encoding="utf-8",
                 )
+                if variant == "v1_naive_llm" and trial_idx == 1:
+                    v1_first_cfg = container_cfg_path
+                if variant == "v2_no_spec_diff" and trial_idx == 1:
+                    v2_first_cfg = container_cfg_path
+                if variant == "v7_local_llm" and trial_idx == 1:
+                    v7_first_cfg = container_cfg_path
 
-                run_sh = trial_dir / "run.sh"
-                run_sh.write_text(
+                host_run_sh = host_trial_dir / "run.sh"
+                container_run_sh = container_trial_dir / "run.sh"
+                host_run_sh.write_text(
                     _render_run_script(
+                        target=target,
+                        protocol=cfg["protocol"],
                         variant=variant,
-                        config_path=config_path,
+                        container_config_path=container_cfg_path,
                         cfg=cfg,
                         paths=paths,
-                        frozen_info=frozen_info,
-                        repo_root=effective_repo_root,
+                        shared_dir=shared_dir_str,
+                        explicit_precomputed=explicit_precomputed,
+                        candidates=candidates,
+                        repo_root=repo_root,
+                        git_pull=git_pull,
+                        git_branch=git_branch,
                         duration_seconds=duration_seconds,
                         naive_target_seeds=naive_target_seeds,
-                        full_seed_manifest=full_seed_manifest,
+                        allow_missing_precomputed=allow_missing_precomputed,
                     ),
                     encoding="utf-8",
                 )
-                _make_executable(run_sh)
+                _make_executable(host_run_sh)
 
-                eval_sh: Path | None = None
+                if variant in MICRO_VARIANTS:
+                    micro_container_scripts.append(container_run_sh)
+
+                host_eval_sh: Path | None = None
+                container_eval_sh: Path | None = None
                 if variant not in MICRO_VARIANTS:
-                    eval_sh = trial_dir / "eval_coverage.sh"
-                    eval_sh.write_text(
-                        _render_eval_coverage_script(config_path, str(paths["output_dir"]), effective_repo_root),
+                    host_eval_sh = host_trial_dir / "eval_coverage.sh"
+                    container_eval_sh = container_trial_dir / "eval_coverage.sh"
+                    host_eval_sh.write_text(
+                        _render_eval_coverage_script(
+                            container_config_path=container_cfg_path,
+                            container_output_dir=str(paths["output_dir"]),
+                            repo_root=repo_root,
+                            git_pull=git_pull,
+                            git_branch=git_branch,
+                        ),
                         encoding="utf-8",
                     )
-                    _make_executable(eval_sh)
+                    _make_executable(host_eval_sh)
 
                 jobs.append(
                     {
                         "target": target,
                         "protocol": cfg["protocol"],
+                        "docker_image": docker_image,
                         "variant": variant,
                         "trial": trial_idx,
                         "is_micro": variant in MICRO_VARIANTS,
-                        "trial_dir": str(trial_dir),
-                        "run_dir": str(run_dir),
+                        "uses_local_llm": variant == "v7_local_llm",
+                        "local_llm_api_key_env": local_llm_api_key_env if variant == "v7_local_llm" else None,
+                        "host_trial_dir": str(host_trial_dir),
+                        "host_run_dir": str(host_trial_dir / "run"),
+                        "host_output_dir": str(host_trial_dir / "run" / "output"),
+                        "trial_dir": str(container_trial_dir),
+                        "run_dir": str(paths["run_dir"]),
                         "output_dir": str(paths["output_dir"]),
                         "corpus_dir": str(paths["corpus_dir"]),
-                        "config_path": str(config_path),
-                        "run_script": str(run_sh),
-                        "eval_coverage_script": str(eval_sh) if eval_sh else None,
-                        "copied_corpus_now": copied_corpus,
-                        "copied_dict_now": copied_dict,
-                        "frozen": frozen_info,
+                        "config_path": str(container_cfg_path),
+                        "run_script": str(container_run_sh),
+                        "eval_coverage_script": str(container_eval_sh) if container_eval_sh else None,
+                        "shared_dir": shared_dir_str,
+                        "precomputed_candidates": candidates,
                     }
                 )
 
+        host_prep_shared = host_target_dir / "prepare_shared.sh"
+        container_prep_shared = container_target_dir / "prepare_shared.sh"
+        host_prep_shared.write_text(
+            _render_prepare_shared_script(
+                target=target,
+                protocol=base_data["protocol"],
+                container_target_dir=container_target_dir,
+                v1_config=v1_first_cfg,
+                v2_config=v2_first_cfg,
+                v7_config=v7_first_cfg,
+                micro_scripts=micro_container_scripts,
+                orig_corpus=orig_corpus_for_target,
+                explicit_precomputed=explicit_precomputed,
+                candidates=candidates,
+                repo_root=repo_root,
+                git_pull=git_pull,
+                git_branch=git_branch,
+                naive_target_seeds=naive_target_seeds,
+                allow_missing_precomputed=allow_missing_precomputed,
+            ),
+            encoding="utf-8",
+        )
+        _make_executable(host_prep_shared)
+
+        target_summaries[target] = {
+            "protocol": base_data["protocol"],
+            "docker_image": docker_image,
+            "precomputed_dir": explicit_precomputed,
+            "precomputed_candidates": candidates,
+            "host_prepare_shared_script": str(host_prep_shared),
+            "prepare_shared_script": str(container_prep_shared),
+        }
+
     manifest = {
-        "format": "protolens.ablation_manifest.v1",
-        "out_root": str(out_root),
+        "format": "protolens.ablation_manifest.v2",
+        "host_out_root": str(host_out),
+        "out_root": str(container_out),
+        "repo_root": repo_root,
+        "git_pull": git_pull,
+        "git_branch": git_branch,
         "targets": list(targets),
+        "target_info": target_summaries,
         "preset": preset,
         "trials": trials,
         "duration_seconds": duration_seconds,
         "job_count": len(jobs),
         "jobs": jobs,
     }
-    (out_root / "manifest.json").write_text(
+    (host_out / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
 
-    eval_all = out_root / "eval_all_queue_coverage.sh"
+    eval_all = host_out / "eval_all_queue_coverage.sh"
     eval_lines = ["#!/usr/bin/env bash", "set -euo pipefail"]
     for job in jobs:
         if job["eval_coverage_script"]:
@@ -618,19 +869,36 @@ def prepare_ablation_suite(
     return manifest
 
 
-def _parse_kv_paths(items: list[str] | None) -> dict[str, Path]:
-    result: dict[str, Path] = {}
+def _parse_kv_strings(items: list[str] | None) -> dict[str, str]:
+    result: dict[str, str] = {}
     for raw in items or []:
         if "=" not in raw:
-            raise ValueError(f"expected target=path, got {raw!r}")
+            raise ValueError(f"expected target=value, got {raw!r}")
         key, val = raw.split("=", 1)
-        result[key.strip().lower()] = Path(val.strip()).expanduser().resolve()
+        result[key.strip().lower()] = val.strip()
     return result
 
 
+def _parse_kv_paths(items: list[str] | None) -> dict[str, Path]:
+    return {k: Path(v).expanduser().resolve() for k, v in _parse_kv_strings(items).items()}
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = ArgumentParser(description="Prepare isolated ProtoLens ablation experiments (4 targets x minimal variants).")
-    parser.add_argument("--out", required=True, help="Output root directory for generated ablation trials")
+    parser = ArgumentParser(
+        description="Prepare Docker-ready ProtoLens ablation runs reusing precomputed pre-fuzz image artifacts."
+    )
+    parser.add_argument("--out", required=True, help="Host output directory for generated ablation trials")
+    parser.add_argument(
+        "--container-out",
+        help="Mount path of --out inside Docker containers (defaults to --out)",
+    )
+    parser.add_argument(
+        "--repo-root",
+        default=DEFAULT_CONTAINER_REPO_ROOT,
+        help=f"ProtoLens git repo path inside containers (default: {DEFAULT_CONTAINER_REPO_ROOT})",
+    )
+    parser.add_argument("--no-git-pull", action="store_true", help="Disable automatic `git pull` at container startup")
+    parser.add_argument("--git-branch", help="Optional git branch to checkout and pull inside containers")
     parser.add_argument(
         "--targets",
         nargs="+",
@@ -644,44 +912,92 @@ def main(argv: list[str] | None = None) -> int:
         help="minimal = vanilla + full + V1..V5 (+ V6 on live555/lightftp); ablations-only = V1..V5 (+ V6 on 2 targets)",
     )
     parser.add_argument("--variants", nargs="+", choices=ALL_VARIANTS, help="Explicit variant list (overrides --preset)")
-    parser.add_argument("--include-micro", action="store_true", help="Also generate 0-fuzz-hour offline ASR micro-ablations")
+    parser.add_argument("--include-micro", action="store_true", help="Include 0-fuzz-hour offline ASR micro-ablations")
+    parser.add_argument(
+        "--include-local-llm",
+        action="store_true",
+        help="Include v7_local_llm (local OpenAI-compatible LLM backbone ablation)",
+    )
+    parser.add_argument(
+        "--local-llm-base-url",
+        default=DEFAULT_LOCAL_LLM_BASE_URL,
+        help=f"Base URL for v7_local_llm (default: {DEFAULT_LOCAL_LLM_BASE_URL})",
+    )
+    parser.add_argument(
+        "--local-llm-model",
+        default=DEFAULT_LOCAL_LLM_MODEL,
+        help=f"Model name for v7_local_llm (default: {DEFAULT_LOCAL_LLM_MODEL})",
+    )
+    parser.add_argument(
+        "--local-llm-api-key-env",
+        default=DEFAULT_LOCAL_LLM_API_KEY_ENV,
+        help=f"Env var holding the local LLM API key (default: {DEFAULT_LOCAL_LLM_API_KEY_ENV})",
+    )
+    parser.add_argument(
+        "--local-llm-timeout",
+        type=int,
+        default=DEFAULT_LOCAL_LLM_TIMEOUT_SECONDS,
+        help=f"Request timeout seconds for v7_local_llm (default: {DEFAULT_LOCAL_LLM_TIMEOUT_SECONDS})",
+    )
     parser.add_argument("--trials", type=int, default=5, help="Independent trials per target/variant (default: 5)")
     parser.add_argument("--duration-seconds", type=int, default=86400, help="Campaign duration in seconds (default: 86400 = 24h)")
     parser.add_argument(
+        "--precomputed-dir",
         "--frozen-dir",
+        dest="precomputed_dir",
         action="append",
-        help="Reuse frozen Phase 1/2 artifacts from a completed Full run: target=/abs/path/to/full_run_dir",
+        help="Override container path to precomputed pre-fuzz run dir: target=/home/ubuntu/experiments/runs/...",
+    )
+    parser.add_argument(
+        "--docker-image",
+        action="append",
+        help="Override Docker image for a target: target=image:tag",
     )
     parser.add_argument(
         "--benchmark-override",
         action="append",
         help="Override benchmark JSON path for a target: target=/abs/path/to/benchmark.json",
     )
-    parser.add_argument("--naive-target-seeds", type=int, default=24, help="Default seed budget for V1 Naive-LLM")
+    parser.add_argument("--naive-target-seeds", type=int, default=24, help="Fallback seed budget for V1 Naive-LLM")
     parser.add_argument(
-        "--repo-root",
-        help="ProtoLens repo path inside the execution container (e.g. /home/ubuntu/protolens)",
+        "--allow-missing-precomputed",
+        action="store_true",
+        help="Allow rebuilding FSM from scratch if precomputed artifacts are absent (off by default to prevent accidental LLM spend)",
     )
     args = parser.parse_args(argv)
 
     manifest = prepare_ablation_suite(
         out_root=Path(args.out),
+        container_out_root=Path(args.container_out) if args.container_out else None,
+        repo_root=args.repo_root,
+        git_pull=not args.no_git_pull,
+        git_branch=args.git_branch,
         targets=[item.strip().lower() for item in args.targets],
         variants=args.variants,
         preset=args.preset,
         trials=args.trials,
         duration_seconds=args.duration_seconds,
-        frozen_dirs=_parse_kv_paths(args.frozen_dir),
+        precomputed_dirs=_parse_kv_strings(args.precomputed_dir),
+        docker_image_overrides=_parse_kv_strings(args.docker_image),
         benchmark_overrides=_parse_kv_paths(args.benchmark_override),
         include_micro=args.include_micro,
+        include_local_llm=args.include_local_llm,
+        local_llm_base_url=args.local_llm_base_url,
+        local_llm_model=args.local_llm_model,
+        local_llm_api_key_env=args.local_llm_api_key_env,
+        local_llm_timeout_seconds=args.local_llm_timeout,
         naive_target_seeds=args.naive_target_seeds,
-        repo_root=Path(args.repo_root) if args.repo_root else None,
+        allow_missing_precomputed=args.allow_missing_precomputed,
     )
     print(
         json.dumps(
             {
                 "manifest": str(Path(args.out).expanduser().resolve() / "manifest.json"),
-                "targets": manifest["targets"],
+                "host_out_root": manifest["host_out_root"],
+                "container_out_root": manifest["out_root"],
+                "repo_root": manifest["repo_root"],
+                "git_pull": manifest["git_pull"],
+                "targets": {t: info["docker_image"] for t, info in manifest["target_info"].items()},
                 "preset": manifest["preset"],
                 "trials": manifest["trials"],
                 "duration_seconds": manifest["duration_seconds"],

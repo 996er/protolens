@@ -33,6 +33,7 @@ VARIANT_ORDER = (
     "v4_no_calib_synth",
     "v5_no_monitor",
     "v6_monitor_no_gcov",
+    "v7_local_llm",
     "full",
 )
 
@@ -44,6 +45,7 @@ VARIANT_LABELS = {
     "v4_no_calib_synth": "V4: w/o CalibSynth",
     "v5_no_monitor": "V5: w/o Monitor",
     "v6_monitor_no_gcov": "V6: Monitor (No-gcov)",
+    "v7_local_llm": "V7: Local-LLM (Qwen4-35B)",
     "full": "ProtoLens (Full)",
     "micro_single_agent": "Micro: Single-Agent",
     "micro_no_defender": "Micro: w/o Defender",
@@ -347,6 +349,13 @@ def _compute_curve_and_auc(
     }
 
 
+def _resolve_existing_dir(job: dict[str, Any], host_key: str, container_key: str) -> Path:
+    host_val = job.get(host_key)
+    if host_val and Path(host_val).exists():
+        return Path(host_val)
+    return Path(job[container_key])
+
+
 def collect_trial_metrics(
     job: dict[str, Any],
     *,
@@ -354,8 +363,8 @@ def collect_trial_metrics(
     step_seconds: int,
     allow_online_gcov_fallback: bool = False,
 ) -> dict[str, Any]:
-    run_dir = Path(job["run_dir"])
-    output_dir = Path(job["output_dir"])
+    run_dir = _resolve_existing_dir(job, "host_run_dir", "run_dir")
+    output_dir = _resolve_existing_dir(job, "host_output_dir", "output_dir")
     stats = _parse_fuzzer_stats(output_dir / "fuzzer_stats")
     start_epoch = _campaign_start_epoch(run_dir, output_dir, stats)
 
