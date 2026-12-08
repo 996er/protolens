@@ -7,7 +7,7 @@ Runs inside each target Docker container right after `git pull`:
    prior ProtoLens generated seeds or protolens_tok_* entries).
 3. Maximally reuses precomputed FSM / Divergence / Conflict / Finding artifacts across
    variants and shared per-target caches to minimize LLM API cost:
-   - full / v4 / v5 / v6  : 0 Phase-1/2 LLM calls (reuse unified_fsm, divergences, conflicts)
+   - full / v4 / v5       : 0 Phase-1/2 LLM calls (reuse unified_fsm, divergences, conflicts)
    - v3_no_asr            : 0 Phase-1/2 LLM calls (reuse unified_fsm, divergences; reason runs with [])
    - v2_no_spec_diff      : 0 Phase-1 LLM calls (hydrate impl_fsm -> unified_fsm + empty divergences;
                             share single Phase-2 reason across all trials)
@@ -333,7 +333,7 @@ def sync_variant_inputs(
         result["ready_stage"] = "needs_naive_seed_gen"
         return result
 
-    if variant in {"full", "v4_no_calib_synth", "v5_no_monitor", "v6_monitor_no_gcov"}:
+    if variant in {"full", "v4_no_calib_synth", "v5_no_monitor"}:
         if precomputed is not None:
             needed = ("unified_fsm.json", "divergences.json", "conflicts.json")
             missing = [n for n in needed if not (precomputed / n).is_file()]

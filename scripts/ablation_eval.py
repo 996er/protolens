@@ -32,7 +32,6 @@ VARIANT_ORDER = (
     "v3_no_asr",
     "v4_no_calib_synth",
     "v5_no_monitor",
-    "v6_monitor_no_gcov",
     "v7_local_llm",
     "full",
 )
@@ -44,7 +43,6 @@ VARIANT_LABELS = {
     "v3_no_asr": "V3: w/o ASR",
     "v4_no_calib_synth": "V4: w/o CalibSynth",
     "v5_no_monitor": "V5: w/o Monitor",
-    "v6_monitor_no_gcov": "V6: Monitor (No-gcov)",
     "v7_local_llm": "V7: Local-LLM (Qwen4-35B)",
     "full": "ProtoLens (Full)",
     "micro_single_agent": "Micro: Single-Agent",

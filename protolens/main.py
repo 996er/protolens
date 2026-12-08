@@ -128,7 +128,7 @@ def cmd_coverage(args: Namespace) -> dict[str, object]:
         coverage_root = config.run_dir / "source_coverage_queue_only"
     else:
         coverage_root = None
-    # Offline coverage commands (especially --queue-only for Vanilla/V6) may run
+    # Offline coverage commands (especially --queue-only for Vanilla/V5) may run
     # on configs that had online source_coverage disabled during fuzzing.
     if not config.source_coverage.enabled:
         updated_cov = replace(

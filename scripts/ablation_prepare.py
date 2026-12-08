@@ -12,7 +12,7 @@ Key features for cost-minimal, reproducible execution:
   2. Automatically discovers and reuses each image's precomputed pre-fuzz artifacts
      (Phase 1 FSM + Phase 2 conflicts/findings), reducing LLM cost to the minimum:
      - vanilla / v5_no_monitor / micro_no_defender : 0 LLM calls
-     - full / v3_no_asr / v4_no_calib_synth / v6   : 0 Phase-1/2 LLM calls (Monitor only)
+     - full / v3_no_asr / v4_no_calib_synth        : 0 Phase-1/2 LLM calls (Monitor only)
      - v2_no_spec_diff                             : 0 Phase-1 calls; 1 shared Phase-2 reason per target
      - v1_naive_llm                                : 1 shared seed batch per target (reused by all trials)
      - micro_single_agent                          : 1 offline reason pass per target (0h fuzz)
@@ -63,13 +63,11 @@ CORE_ABLATION_VARIANTS = (
     "v4_no_calib_synth",
     "v5_no_monitor",
 )
-V6_DEFAULT_TARGETS = ("live555", "lightftp")
 MICRO_VARIANTS = ("micro_single_agent", "micro_no_defender")
 ALL_VARIANTS = (
     "vanilla",
     "full",
     *CORE_ABLATION_VARIANTS,
-    "v6_monitor_no_gcov",
     "v7_local_llm",
     *MICRO_VARIANTS,
 )
@@ -203,10 +201,6 @@ def build_variant_config(
     elif variant == "v5_no_monitor":
         path_calib["enabled"] = True
         monitor["enabled"] = False
-        source_cov["enabled"] = False
-    elif variant == "v6_monitor_no_gcov":
-        path_calib["enabled"] = True
-        monitor["enabled"] = True
         source_cov["enabled"] = False
     elif variant == "v7_local_llm":
         path_calib["enabled"] = True
@@ -669,14 +663,10 @@ def prepare_ablation_suite(
             target_variants = list(variants)
         elif preset == "minimal":
             target_variants = ["vanilla", "full", *CORE_ABLATION_VARIANTS]
-            if target in V6_DEFAULT_TARGETS:
-                target_variants.append("v6_monitor_no_gcov")
         elif preset == "ablations-only":
             target_variants = list(CORE_ABLATION_VARIANTS)
-            if target in V6_DEFAULT_TARGETS:
-                target_variants.append("v6_monitor_no_gcov")
         else:
-            target_variants = ["vanilla", "full", *CORE_ABLATION_VARIANTS, "v6_monitor_no_gcov"]
+            target_variants = ["vanilla", "full", *CORE_ABLATION_VARIANTS, "v7_local_llm"]
 
         if include_local_llm and "v7_local_llm" not in target_variants:
             target_variants.append("v7_local_llm")
@@ -909,7 +899,7 @@ def main(argv: list[str] | None = None) -> int:
         "--preset",
         choices=("minimal", "ablations-only", "all"),
         default="minimal",
-        help="minimal = vanilla + full + V1..V5 (+ V6 on live555/lightftp); ablations-only = V1..V5 (+ V6 on 2 targets)",
+        help="minimal = vanilla + full + V1..V5; ablations-only = V1..V5; all = minimal + v7_local_llm",
     )
     parser.add_argument("--variants", nargs="+", choices=ALL_VARIANTS, help="Explicit variant list (overrides --preset)")
     parser.add_argument("--include-micro", action="store_true", help="Include 0-fuzz-hour offline ASR micro-ablations")
