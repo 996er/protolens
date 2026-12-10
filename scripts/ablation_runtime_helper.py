@@ -437,23 +437,71 @@ def sync_variant_inputs(
     raise ValueError(f"unsupported variant: {variant}")
 
 
+def _copy_world_readable(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.parent / f".{dst.name}.tmp.{os.getpid()}"
+    try:
+        shutil.copyfile(src, tmp)
+        os.chmod(tmp, 0o644)
+        tmp.replace(dst)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def _check_shared_llm_logs_healthy(variant: str, run_dir: Path) -> None:
+    """Reject persisting shared caches when all LLM calls failed and fell back to rules."""
+    findings_dir = run_dir / "findings"
+    if not findings_dir.is_dir():
+        return
+    llm_logs = sorted(findings_dir.glob("*.llm.jsonl"))
+    if not llm_logs:
+        return
+    fallback_events = 0
+    succeeded_calls = 0
+    sample_error = ""
+    for log_path in llm_logs:
+        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("final_status") == "llm_failed_rule_fallback_required":
+                fallback_events += 1
+                err = entry.get("error")
+                if isinstance(err, dict) and not sample_error:
+                    sample_error = f"{err.get('type', 'Error')}: {err.get('message', '')}"
+            elif "parsed_findings" in entry or "accepted_candidates" in entry:
+                succeeded_calls += 1
+    if fallback_events > 0 and succeeded_calls == 0:
+        raise RuntimeError(
+            f"Refusing to save shared cache for {variant}: all LLM calls fell back to rules "
+            f"(fallback_events={fallback_events}, error={sample_error!r}). "
+            "Check API key / base_url environment variables before retrying."
+        )
+
+
 def save_shared_cache(*, variant: str, run_dir: Path, corpus_dir: Path, shared_dir: Path) -> dict[str, Any]:
+    _check_shared_llm_logs_healthy(variant, run_dir)
     shared_dir.mkdir(parents=True, exist_ok=True)
     saved: list[str] = []
     if variant in {"v2_no_spec_diff", "v7_local_llm"}:
         for name in ("unified_fsm.json", "divergences.json", "conflicts.json", "conflict_reference_report.json"):
             src = run_dir / name
             if src.is_file():
-                tmp = shared_dir / f".{name}.tmp.{os.getpid()}"
-                shutil.copy2(src, tmp)
-                tmp.replace(shared_dir / name)
+                _copy_world_readable(src, shared_dir / name)
                 saved.append(name)
         src_findings = run_dir / "findings"
         if src_findings.is_dir():
             dst_findings = shared_dir / "findings"
             dst_findings.mkdir(parents=True, exist_ok=True)
             for log_file in sorted(src_findings.glob("*.llm.jsonl")):
-                shutil.copy2(log_file, dst_findings / log_file.name)
+                _copy_world_readable(log_file, dst_findings / log_file.name)
                 saved.append(f"findings/{log_file.name}")
     elif variant == "v1_naive_llm":
         seeds_dir = shared_dir / "seeds"
@@ -465,21 +513,19 @@ def save_shared_cache(*, variant: str, run_dir: Path, corpus_dir: Path, shared_d
             if not src.is_file():
                 src = corpus_dir / src.name
             if src.is_file():
-                shutil.copy2(src, seeds_dir / src.name)
+                _copy_world_readable(src, seeds_dir / src.name)
                 saved.append(f"seeds/{src.name}")
         for name in ("naive_llm_manifest.json", "seed_manifest.json", "aflnet_corpus_manifest.json"):
             src = run_dir / name
             if src.is_file():
-                tmp = shared_dir / f".{name}.tmp.{os.getpid()}"
-                shutil.copy2(src, tmp)
-                tmp.replace(shared_dir / name)
+                _copy_world_readable(src, shared_dir / name)
                 saved.append(name)
         src_findings = run_dir / "findings"
         if src_findings.is_dir():
             dst_findings = shared_dir / "findings"
             dst_findings.mkdir(parents=True, exist_ok=True)
             for log_file in sorted(src_findings.glob("*.llm.jsonl")):
-                shutil.copy2(log_file, dst_findings / log_file.name)
+                _copy_world_readable(log_file, dst_findings / log_file.name)
                 saved.append(f"findings/{log_file.name}")
     return {"variant": variant, "shared_dir": str(shared_dir), "saved_files": saved}
 

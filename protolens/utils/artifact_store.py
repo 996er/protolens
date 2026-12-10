@@ -31,6 +31,7 @@ class ArtifactStore:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(_jsonable(data), handle, ensure_ascii=False, indent=2, sort_keys=True)
                 handle.write("\n")
+            os.chmod(tmp_name, 0o644)
             os.replace(tmp_name, path)
         finally:
             if os.path.exists(tmp_name):
@@ -56,6 +57,7 @@ class ArtifactStore:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(text)
+            os.chmod(tmp_name, 0o644)
             os.replace(tmp_name, path)
         finally:
             if os.path.exists(tmp_name):

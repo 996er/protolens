@@ -453,6 +453,7 @@ def _render_run_script(
         '  "exit_code": ${EXIT_CODE}',
         "}",
         "EOF",
+        'chmod -R a+rX "${RUN_DIR}" "${CORPUS_DIR}" 2>/dev/null || true',
         "",
     ])
     return "\n".join(lines)
@@ -583,8 +584,16 @@ def _render_prepare_shared_script(
         ])
 
     for mscript in micro_scripts:
-        lines.append(f'PROTOLENS_GIT_SYNC=0 bash {shlex.quote(str(mscript))}')
+        m_run_dir = mscript.parent / "run"
+        m_conflicts = m_run_dir / "conflicts.json"
+        m_meta = m_run_dir / "campaign_meta.json"
+        lines.extend([
+            f'if [ ! -f {shlex.quote(str(m_conflicts))} ] || [ ! -f {shlex.quote(str(m_meta))} ]; then',
+            f'  PROTOLENS_GIT_SYNC=0 bash {shlex.quote(str(mscript))}',
+            "fi",
+        ])
 
+    lines.append(f'chmod -R a+rX {shlex.quote(str(container_target_dir))} 2>/dev/null || true')
     lines.append(f'echo "[protolens-ablation] shared preparation done for {target}."')
     lines.append("")
     return "\n".join(lines)
@@ -606,6 +615,7 @@ def _render_eval_coverage_script(
         *_git_sync_block(git_pull, git_branch),
         f'python3 -m protolens.main coverage --config {shlex.quote(str(container_config_path))} '
         f'--output-dir {shlex.quote(container_output_dir)} --once --queue-only',
+        f'chmod -R a+rX {shlex.quote(str(Path(container_output_dir).parent))} 2>/dev/null || true',
         "",
     ])
 

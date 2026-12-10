@@ -50,7 +50,7 @@
       "-m",
       "none",
       "-t",
-      "5000",
+      "5000+",
       "-c",
       "/home/ubuntu/experiments/clean",
       "--",

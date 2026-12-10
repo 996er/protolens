@@ -149,6 +149,37 @@ def _run_docker_task(
     }
 
 
+def validate_required_api_keys(
+    tasks: list[dict[str, Any]],
+    *,
+    env_file: str | None,
+    extra_envs: list[str] | None,
+    environ: dict[str, str] | None = None,
+) -> list[str]:
+    """Return missing API key env var names required by scheduled local-LLM tasks."""
+    if env_file:
+        return []
+    env_map = os.environ if environ is None else environ
+    explicit_keys: set[str] = set()
+    for item in extra_envs or []:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            if v.strip():
+                explicit_keys.add(k.strip())
+    missing: list[str] = []
+    seen: set[str] = set()
+    for task in tasks:
+        if not task.get("uses_local_llm"):
+            continue
+        key_env = str(task.get("local_llm_api_key_env") or "LOCAL_LLM_API_KEY").strip()
+        if not key_env or key_env in seen:
+            continue
+        seen.add(key_env)
+        if not env_map.get(key_env, "").strip() and key_env not in explicit_keys:
+            missing.append(key_env)
+    return missing
+
+
 def _filter_jobs(
     manifest: dict[str, Any],
     *,
@@ -282,6 +313,11 @@ def main(argv: list[str] | None = None) -> int:
                 f"(defaults to {DEFAULT_LOCAL_LLM_STAGGER_SECONDS}s when scheduling v7_local_llm, else 0)"
             ),
         )
+        p.add_argument(
+            "--skip-key-check",
+            action="store_true",
+            help="Skip fail-fast validation of LOCAL_LLM_API_KEY before launching v7_local_llm containers",
+        )
         p.add_argument("--dry-run", action="store_true", help="Print docker run commands without executing")
 
     prep_p = sub.add_parser(
@@ -311,9 +347,16 @@ def main(argv: list[str] | None = None) -> int:
     tasks: list[dict[str, Any]] = []
     if args.action == "prepare-shared":
         want_targets = {t.lower() for t in args.targets} if args.targets else None
+        local_llm_by_target: dict[str, str] = {}
+        for job in manifest.get("jobs", []):
+            if job.get("uses_local_llm") or job.get("variant") == "v7_local_llm":
+                local_llm_by_target[job["target"].lower()] = str(
+                    job.get("local_llm_api_key_env") or "LOCAL_LLM_API_KEY"
+                )
         for target, info in manifest.get("target_info", {}).items():
             if want_targets and target.lower() not in want_targets:
                 continue
+            key_env = local_llm_by_target.get(target.lower())
             tasks.append({
                 "label": f"{target}/prepare-shared",
                 "image": info["docker_image"],
@@ -325,6 +368,8 @@ def main(argv: list[str] | None = None) -> int:
                 "env_file": args.env_file,
                 "extra_envs": args.extra_envs,
                 "extra_docker_args": args.extra_docker_args,
+                "uses_local_llm": key_env is not None,
+                "local_llm_api_key_env": key_env,
             })
     elif args.action == "run":
         jobs = _filter_jobs(
@@ -382,6 +427,22 @@ def main(argv: list[str] | None = None) -> int:
                 "extra_envs": args.extra_envs,
                 "extra_docker_args": args.extra_docker_args,
             })
+
+    missing_keys = validate_required_api_keys(
+        tasks,
+        env_file=args.env_file,
+        extra_envs=args.extra_envs,
+    )
+    if missing_keys and not args.skip_key_check:
+        msg = (
+            f"Missing required local LLM API key env var(s) {missing_keys} for v7_local_llm. "
+            f"Set `export {missing_keys[0]}=...` or pass `--env-file` (or `--skip-key-check` to bypass)."
+        )
+        if args.dry_run:
+            print(f"[WARN] {msg}", file=sys.stderr)
+        else:
+            print(f"[ERROR] {msg}", file=sys.stderr)
+            return 1
 
     has_local_llm_task = any(task.get("uses_local_llm") for task in tasks)
     if args.stagger_seconds is not None:
