@@ -30,6 +30,7 @@ from protolens.fsm.fsm_model import (
 )
 from protolens.fsm.impl_fsm_builder import ImplementationFSMBuilder
 from protolens.fsm.spec_fsm_builder import SpecificationFSMBuilder
+from protolens.fuzzer.aflnet_adapter import _AFLNetCommandOptions
 from protolens.fuzzer.aflnet_feedback import (
     AFLNetDynamicAnalyzer,
     AFLNetStateMapper,
@@ -43,6 +44,7 @@ from protolens.fuzzer.path_planner import PathPlanner
 from protolens.fuzzer.path_calibrator import PathCalibrator
 from protolens.fuzzer.state_aware_synthesizer import StateAwareTestSynthesizer
 from protolens.fuzzer.transport_harness import TransportAwareHarness
+from protolens.tools.corpus_encoder import extract_base_seed_prefixes
 from protolens.utils.artifact_store import ArtifactStore
 from protolens.utils.llm_client import LLMClient
 from protolens.utils.logger import Logger
@@ -80,7 +82,8 @@ class ProtoLensPipeline:
         self.crash_replay_verifier = CrashReplayVerifier()
         self.closed_loop_replanner = ClosedLoopReplanner()
         self.transport_harness = TransportAwareHarness()
-        self.monitor_agent = MonitorAgent(self.llm_client)
+        monitor_llm_client = _build_monitor_llm_client(config, self.llm_client)
+        self.monitor_agent = MonitorAgent(monitor_llm_client)
         self.logger.debug(
             "pipeline initialized",
             protocol=config.protocol,
@@ -486,12 +489,14 @@ class ProtoLensPipeline:
                          selected=len(planned_paths), probes=calibration["probe_count"],
                          statuses=calibration["status_counts"])
         planned_paths.extend(self.cross_layer_fuzzer.synthesize_interleavings(conflicts))
+        base_seed_prefixes = _base_seed_prefixes_from_config(self.config)
         seed_intents = self.state_aware_synthesizer.synthesize(
             planned_paths,
             conflicts,
             self.config.protocol,
             fsm=fsm,
             enable_seed_families=self.config.ablation.enable_seed_families,
+            base_seed_prefixes=base_seed_prefixes,
         )
         directed_generation = {
             "format": "protolens.directed_generation.v1",
@@ -958,6 +963,31 @@ def _code_evidence_from_fsm(fsm: ProtocolFSM) -> list[Evidence]:
 
 def _llm_cache_identity(config: ProtoLensConfig) -> dict[str, object]:
     return LLMClient.from_config(config.llm).cache_identity()
+
+
+def _build_monitor_llm_client(config: ProtoLensConfig, default_client: LLMClient) -> LLMClient:
+    """Allow MonitorAgent to use a stronger model/retry budget without changing pre-fuzz checkpoints."""
+    monitor_cfg = config.monitor_agent
+    if not monitor_cfg.llm_model and monitor_cfg.llm_retries is None:
+        return default_client
+    monitor_llm = replace(
+        config.llm,
+        model=monitor_cfg.llm_model or config.llm.model,
+        retries=monitor_cfg.llm_retries if monitor_cfg.llm_retries is not None else config.llm.retries,
+    )
+    return LLMClient.from_config(monitor_llm)
+
+
+def _base_seed_prefixes_from_config(config: ProtoLensConfig) -> list[list[str]]:
+    if not config.aflnet.cmd:
+        return []
+    options = _AFLNetCommandOptions.from_command(
+        list(config.aflnet.cmd),
+        config.aflnet.working_directory(config.source_root),
+    )
+    if options.corpus_dir is None or not options.corpus_dir.is_dir():
+        return []
+    return extract_base_seed_prefixes(options.corpus_dir, config.protocol)
 
 
 def _pending_crash_replay(fuzz_result: FuzzResult) -> dict[str, object]:

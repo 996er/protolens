@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from protolens.protocols import seed_message_contract, protocol_profile
-from protolens.tools.wire_protocols import wire_method
+from protolens.tools.wire_protocols import split_wire_messages, wire_method
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,7 +13,7 @@ import time
 
 from protolens.config import ProtoLensConfig
 from protolens.fsm.fsm_model import Conflict, FuzzResult, PlannedStatePath, stable_id
-from protolens.tools.corpus_encoder import CorpusEncoder
+from protolens.tools.corpus_encoder import CorpusEncoder, extract_corpus_context
 from protolens.utils.client_messages import client_seed_message
 from protolens.utils.llm_client import LLMClient
 
@@ -41,6 +41,14 @@ class MonitorAgent:
         self._coverage_llm_calls: dict[str, int] = {}
         self._coverage_llm_failures: dict[str, int] = {}
         self._coverage_llm_retry_after: dict[str, float] = {}
+        self._coverage_llm_last_call_at: dict[str, float] = {}
+        self._last_any_llm_call_at = 0.0
+        self._last_periodic_branches = 0
+        self._campaign_started_at = 0.0
+        self._consecutive_zero_yield_rounds = 0
+        self._last_round_seed_hashes: list[str] = []
+        self._last_round_evaluated = True
+        self._queue_hash_cache: dict[str, tuple[int, int, str]] = {}
         self._manifest_seeds: list[dict[str, Any]] = []
         self._manifest_loaded = False
         self._decisions: list[dict[str, Any]] = []
@@ -90,8 +98,20 @@ class MonitorAgent:
 
         signature = _coverage_signature(snapshot)
         execs_done = int(snapshot["execs_done"])
-        if self._last_improvement is None or signature != self._last_improvement.signature:
+        if self._campaign_started_at <= 0.0:
+            self._campaign_started_at = now
+        periodic_due = False
+        if monitor_config.periodic_trigger_seconds > 0:
+            since_last_call = now - (self._last_any_llm_call_at or self._campaign_started_at)
+            cur_branches = int(snapshot.get("source_covered_branches", 0))
+            branch_growth = cur_branches - self._last_periodic_branches
+            min_growth = max(3, int(round(self._last_periodic_branches * 0.005)))
+            if since_last_call >= monitor_config.periodic_trigger_seconds and branch_growth < min_growth:
+                periodic_due = True
+
+        if not periodic_due and (self._last_improvement is None or signature != self._last_improvement.signature):
             self._last_improvement = _CoveragePoint(signature=signature, execs_done=execs_done, observed_at=now)
+            self._consecutive_zero_yield_rounds = 0
             return self._record(
                 {
                     "status": "improving",
@@ -99,10 +119,12 @@ class MonitorAgent:
                     "coverage_snapshot": snapshot,
                 }
             )
+        if self._last_improvement is None:
+            self._last_improvement = _CoveragePoint(signature=signature, execs_done=execs_done, observed_at=now)
 
         stagnant_for = now - self._last_improvement.observed_at
         exec_delta = max(0, execs_done - self._last_improvement.execs_done)
-        if stagnant_for < monitor_config.stagnation_seconds:
+        if not periodic_due and stagnant_for < monitor_config.stagnation_seconds:
             return self._record(
                 {
                     "status": "not_stagnant",
@@ -111,7 +133,7 @@ class MonitorAgent:
                     "stagnant_for_seconds": round(stagnant_for, 3),
                 }
             )
-        if exec_delta < monitor_config.min_exec_delta and _as_float(snapshot["execs_per_sec"]) > 0:
+        if not periodic_due and exec_delta < monitor_config.min_exec_delta and _as_float(snapshot["execs_per_sec"]) > 0:
             return self._record(
                 {
                     "status": "warming_up",
@@ -123,7 +145,64 @@ class MonitorAgent:
 
         self._load_seed_manifest(config)
         self._refresh_seed_receipts(config, dynamic)
+        self._update_yield_tracker()
         signature_key = _signature_key(signature)
+        if monitor_config.skip_when_pending_imports and not force:
+            pending_imports = self._pending_import_count(config)
+            if pending_imports > 0:
+                self._write_seed_manifest(config)
+                return self._record(
+                    {
+                        "status": "awaiting_import_receipts",
+                        "reason": "previous monitor breakthrough seeds are still pending execution by AFLNet",
+                        "coverage_snapshot": snapshot,
+                        "coverage_signature_key": signature_key,
+                        "pending_import_count": pending_imports,
+                    }
+                )
+        if (
+            monitor_config.max_zero_yield_consecutive_rounds > 0
+            and self._consecutive_zero_yield_rounds >= monitor_config.max_zero_yield_consecutive_rounds
+        ):
+            self._write_seed_manifest(config)
+            return self._record(
+                {
+                    "status": "stagnant_yield_suppressed",
+                    "reason": "consecutive zero-yield monitor rounds reached limit; pausing monitor LLM until coverage improves",
+                    "coverage_snapshot": snapshot,
+                    "coverage_signature_key": signature_key,
+                    "consecutive_zero_yield_rounds": self._consecutive_zero_yield_rounds,
+                    "generated_seeds": [],
+                }
+            )
+        if (
+            self._consecutive_zero_yield_rounds > 0
+            and monitor_config.yield_backoff_factor > 1.0
+            and self._last_any_llm_call_at > 0.0
+        ):
+            base_cooldown = (
+                monitor_config.signature_cooldown_seconds
+                if monitor_config.signature_cooldown_seconds > 0
+                else monitor_config.stagnation_seconds
+            )
+            if base_cooldown > 0:
+                backoff_seconds = min(
+                    monitor_config.max_yield_backoff_seconds,
+                    base_cooldown * (monitor_config.yield_backoff_factor ** self._consecutive_zero_yield_rounds),
+                )
+                if now - self._last_any_llm_call_at < backoff_seconds:
+                    self._write_seed_manifest(config)
+                    return self._record(
+                        {
+                            "status": "stagnant_yield_backoff",
+                            "reason": "backing off monitor LLM after consecutive zero-yield breakthrough rounds",
+                            "coverage_snapshot": snapshot,
+                            "coverage_signature_key": signature_key,
+                            "consecutive_zero_yield_rounds": self._consecutive_zero_yield_rounds,
+                            "yield_backoff_seconds": round(backoff_seconds, 3),
+                            "generated_seeds": [],
+                        }
+                    )
         if (
             self._coverage_llm_calls.get(signature_key, 0)
             >= monitor_config.max_llm_calls_per_stagnation_signature
@@ -140,6 +219,21 @@ class MonitorAgent:
                     "generated_seeds": [],
                     "bottleneck": _bottleneck(dynamic, planned_paths),
                     "llm_calls_for_signature": self._coverage_llm_calls.get(signature_key, 0),
+                }
+            )
+        if (
+            not periodic_due
+            and monitor_config.signature_cooldown_seconds > 0
+            and signature_key in self._coverage_llm_last_call_at
+            and now - self._coverage_llm_last_call_at[signature_key] < monitor_config.signature_cooldown_seconds
+        ):
+            return self._record(
+                {
+                    "status": "not_stagnant",
+                    "reason": "awaiting signature cooldown before issuing another monitor LLM call for this signature",
+                    "coverage_snapshot": snapshot,
+                    "coverage_signature_key": signature_key,
+                    "stagnant_for_seconds": round(stagnant_for, 3),
                 }
             )
         retry_after = self._coverage_llm_retry_after.get(signature_key, 0.0)
@@ -178,6 +272,7 @@ class MonitorAgent:
                 }
             )
         self._write_seed_manifest(config)
+        effective_batch = max(1, monitor_config.max_seed_batch - self._consecutive_zero_yield_rounds)
 
         analysis = self._analyze_bottleneck_with_llm(
             config,
@@ -186,6 +281,7 @@ class MonitorAgent:
             planned_paths,
             conflicts,
             seed_feedback,
+            max_candidates=effective_batch,
         )
         if not analysis.get("ok"):
             failures = self._coverage_llm_failures.get(signature_key, 0) + 1
@@ -210,9 +306,29 @@ class MonitorAgent:
             )
 
         self._coverage_llm_calls[signature_key] = self._coverage_llm_calls.get(signature_key, 0) + 1
+        self._coverage_llm_last_call_at[signature_key] = now
+        self._last_any_llm_call_at = now
+        self._last_periodic_branches = int(snapshot.get("source_covered_branches", 0))
         self._coverage_llm_failures.pop(signature_key, None)
         self._coverage_llm_retry_after.pop(signature_key, None)
-        seeds, skipped = self._write_llm_breakthrough_seeds(config, planned_paths, conflicts, analysis, dynamic)
+        seeds, skipped = self._write_llm_breakthrough_seeds(
+            config,
+            planned_paths,
+            conflicts,
+            analysis,
+            dynamic,
+            corpus_dir=Path(fuzz_result.corpus_dir) if fuzz_result.corpus_dir else None,
+            output_dir=Path(fuzz_result.output_dir) if fuzz_result.output_dir else None,
+            max_batch=effective_batch,
+        )
+        if seeds:
+            self._last_round_seed_hashes = [str(item.get("payload_sha256", "")) for item in seeds if item.get("payload_sha256")]
+            self._last_round_evaluated = False
+        else:
+            self._consecutive_zero_yield_rounds += 1
+            self._last_round_seed_hashes = []
+            self._last_round_evaluated = True
+        self._write_seed_manifest(config)
         decision = {
             "status": "stagnant" if seeds else "stagnant_no_seed",
             "reason": (
@@ -224,6 +340,8 @@ class MonitorAgent:
             "coverage_signature_key": signature_key,
             "stagnant_for_seconds": round(stagnant_for, 3),
             "exec_delta_since_improvement": exec_delta,
+            "effective_seed_batch": effective_batch,
+            "consecutive_zero_yield_rounds": self._consecutive_zero_yield_rounds,
             "import_dir": str(self.import_dir(config)),
             "generated_seeds": seeds,
             "skipped_candidates": skipped,
@@ -238,6 +356,74 @@ class MonitorAgent:
         if seeds:
             self._last_improvement = _CoveragePoint(signature=signature, execs_done=execs_done, observed_at=now)
         return self._record(decision)
+
+    def _update_yield_tracker(self) -> None:
+        if self._last_round_evaluated or not self._last_round_seed_hashes:
+            return
+        by_hash = {
+            str(seed.get("payload_sha256", "")): seed
+            for seed in self._manifest_seeds
+            if isinstance(seed, dict) and seed.get("payload_sha256")
+        }
+        round_seeds = [by_hash[h] for h in self._last_round_seed_hashes if h in by_hash]
+        if not round_seeds:
+            self._last_round_evaluated = True
+            return
+        receipts = [
+            seed.get("execution_receipt") if isinstance(seed.get("execution_receipt"), dict) else {}
+            for seed in round_seeds
+        ]
+        if any(bool(r.get("saved_interesting")) for r in receipts):
+            self._consecutive_zero_yield_rounds = 0
+            self._last_round_evaluated = True
+        elif all(bool(r.get("processed")) for r in receipts):
+            self._consecutive_zero_yield_rounds += 1
+            self._last_round_evaluated = True
+
+    def _pending_import_count(self, config: ProtoLensConfig) -> int:
+        import_dir = self.import_dir(config)
+        processed_dir = import_dir / ".processed"
+        pending = 0
+        for seed in self._manifest_seeds:
+            if not isinstance(seed, dict):
+                continue
+            receipt = seed.get("execution_receipt") if isinstance(seed.get("execution_receipt"), dict) else {}
+            if receipt.get("processed"):
+                continue
+            seed_path = Path(str(seed.get("path", "")))
+            if seed_path.is_file() and not (processed_dir / seed_path.name).is_file():
+                pending += 1
+        return pending
+
+    def _existing_queue_hashes(self, output_dir: Path | None) -> set[str]:
+        if output_dir is None:
+            return set()
+        queue_dir = output_dir / "queue"
+        if not queue_dir.is_dir():
+            return set()
+        hashes: set[str] = set()
+        seen_names: set[str] = set()
+        for entry in queue_dir.iterdir():
+            if not entry.is_file() or entry.name.startswith("."):
+                continue
+            seen_names.add(entry.name)
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            cached = self._queue_hash_cache.get(entry.name)
+            if cached and cached[0] == st.st_size and cached[1] == st.st_mtime_ns:
+                hashes.add(cached[2])
+                continue
+            try:
+                digest = hashlib.sha256(entry.read_bytes()).hexdigest()
+            except OSError:
+                continue
+            self._queue_hash_cache[entry.name] = (st.st_size, st.st_mtime_ns, digest)
+            hashes.add(digest)
+        if len(self._queue_hash_cache) > len(seen_names) + 256:
+            self._queue_hash_cache = {k: v for k, v in self._queue_hash_cache.items() if k in seen_names}
+        return hashes
 
     def report(self) -> dict[str, Any]:
         return {
@@ -276,33 +462,38 @@ class MonitorAgent:
         planned_paths: list[PlannedStatePath],
         conflicts: list[Conflict],
         seed_feedback: dict[str, Any] | None = None,
+        *,
+        max_candidates: int | None = None,
     ) -> dict[str, Any]:
         if self.llm_client.is_offline:
             return {"ok": False, "error": "monitor_agent requires an online LLM provider for stagnant coverage analysis"}
 
-        uncovered_regions = _uncovered_region_context(dynamic.get("source_coverage"))
+        manifest = self._load_seed_manifest(config)
+        region_feedback = _region_feedback_context(manifest, config.monitor_agent.region_failure_threshold)
+        suppressed_region_ids = set(region_feedback.get("suppressed_region_ids", []))
+        all_uncovered_regions = _uncovered_region_context(dynamic.get("source_coverage"))
+        unsuppressed_regions = [r for r in all_uncovered_regions if r.get("id") not in suppressed_region_ids]
+        uncovered_regions = (unsuppressed_regions or all_uncovered_regions)[:8]
+        target_batch = max(1, max_candidates or config.monitor_agent.max_seed_batch)
         payload = {
             "task": (
-                "Analyze why the AFLNet campaign is coverage-stagnant and return concrete protocol "
-                "seed candidates likely to break strong state guards. Mutate only the verified execution frontier "
-                "reconstructed from AFLNet IPSM/queue feedback. Use only client-sendable protocol messages. "
-                "Do not include transport actions such as TCP reset, half-close, or TLS renegotiation."
-                " Top-level source_coverage is global cumulative coverage across all collected gcov replays. "
-                "When it is present, prioritize small frontier mutations that exercise its "
-                "uncovered source lines, branches and functions. Name the source file and line in "
-                "expected_new_coverage, explain the input/guard needed, and use recent_cases to avoid "
-                "repeating low-yield strategies. When uncovered_regions is non-empty, every candidate must "
-                "set target_uncovered_region_id to a different available region and explain the code guard "
-                "visible in its source_excerpt. Diversify candidates across distinct uncovered regions. "
-                "Coverage measured on the independent gcov target is "
-                "an observation, not proof of identical coverage in the AFLNet binary."
-                " Use monitor_seed_feedback execution_path to inspect the actual response-state sequence "
-                "and per-message cumulative states, including discarded seeds. Bitmap slots are hashed "
-                "feedback, not ordered source branches. Per-seed source_coverage contains only replay status, "
-                "global coverage totals at collection time and that replay's new-coverage delta; "
-                "it does not contain a per-seed source execution trace."
+                "Analyze why the AFLNet campaign is coverage-stagnant and return at most max_seed_candidates "
+                "high-precision, orthogonal protocol seed candidates likely to break strong state guards. "
+                "Prefer minimal counterfactual deltas on a verified execution_frontier prefix: keep the "
+                "verified prefix intact and change only the field/message needed to flip the exact "
+                "PARTIAL BRANCH GUARD shown in uncovered_regions[].source_excerpt. Use only client-sendable "
+                "protocol messages. Do not include transport actions such as TCP reset, half-close, or TLS "
+                "renegotiation. Top-level source_coverage is global cumulative coverage across all collected "
+                "gcov replays. When uncovered_regions is non-empty, every candidate must target a DIFFERENT "
+                "available target_uncovered_region_id (never repeat a region within the same batch and never "
+                "retry region_feedback.suppressed_region_ids), name the source file and line in "
+                "expected_new_coverage, and explain the exact branch condition being flipped. "
+                "Use monitor_seed_feedback execution_path to inspect the actual response-state sequence "
+                "and why prior discarded seeds were rejected. Avoid repeating low-yield strategies or "
+                "suppressed frontier buckets."
             ),
             "protocol": config.protocol,
+            "max_seed_candidates": target_batch,
             "seed_message_contract": seed_message_contract(config.protocol),
             "target_name": config.target_name,
             "fuzz_result": {
@@ -312,19 +503,20 @@ class MonitorAgent:
                 "hangs": fuzz_result.hangs[:20],
             },
             "dynamic_feedback": _compact_dynamic(dynamic),
-            "source_coverage": dynamic.get("source_coverage", {"present": False}),
+            "source_coverage": _compact_source_coverage(dynamic.get("source_coverage", {"present": False})),
             "uncovered_regions": uncovered_regions,
+            "region_feedback": region_feedback,
             "execution_frontier": _execution_frontier_context(dynamic),
             "planned_paths": _planned_path_context(planned_paths, config.protocol),
             "conflicts": _conflict_context(conflicts),
             "seed_feedback": _seed_feedback_context(seed_feedback),
-            "monitor_seed_feedback": _monitor_seed_feedback_context(self._load_seed_manifest(config)),
+            "monitor_seed_feedback": _monitor_seed_feedback_context(manifest),
             "frontier_feedback": _frontier_feedback_context(
-                self._load_seed_manifest(config),
+                manifest,
                 config.monitor_agent.frontier_failure_threshold,
             ),
             "heuristic_seed_templates": _heuristic_seed_templates(planned_paths, config.protocol),
-            "previous_monitor_seeds": _previous_seed_context(self._load_seed_manifest(config)),
+            "previous_monitor_seeds": _previous_seed_context(manifest),
             "required_output": {
                 "bottleneck_summary": "short explanation grounded in the dynamic feedback",
                 "seed_candidates": [
@@ -395,11 +587,23 @@ class MonitorAgent:
         conflicts: list[Conflict],
         analysis: dict[str, Any],
         dynamic: dict[str, Any] | None = None,
+        *,
+        corpus_dir: Path | None = None,
+        output_dir: Path | None = None,
+        max_batch: int | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         self._load_seed_manifest(config)
         import_dir = self.import_dir(config)
         import_dir.mkdir(parents=True, exist_ok=True)
         (import_dir / ".processed").mkdir(exist_ok=True)
+        protocol_context = extract_corpus_context(corpus_dir, config.protocol)
+        existing_queue_hashes = self._existing_queue_hashes(output_dir)
+        region_feedback = _region_feedback_context(
+            {"seeds": self._manifest_seeds},
+            config.monitor_agent.region_failure_threshold,
+        )
+        suppressed_regions = set(region_feedback.get("suppressed_region_ids", []))
+        batch_limit = max(1, max_batch or config.monitor_agent.max_seed_batch)
         conflict_index = {conflict.id: conflict for conflict in conflicts}
         regions_by_id = {
             str(region.get("id", "")): region
@@ -410,28 +614,71 @@ class MonitorAgent:
         paths_by_conflict: dict[str, list[PlannedStatePath]] = {}
         for path in planned_paths:
             paths_by_conflict.setdefault(path.conflict_id, []).append(path)
+        has_any_reachable_path = any(path.reachable and path.messages for path in planned_paths)
+        used_regions_in_batch: set[str] = set()
         written: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
         for candidate in analysis.get("seed_candidates", []):
             conflict_id = str(candidate["conflict_id"])
             candidate_id = str(candidate.get("candidate_id", "")).strip()
-            path = _select_candidate_path(candidate_id, conflict_id, path_by_candidate, paths_by_conflict)
-            if path is None:
+            target_region_id = str(candidate.get("target_uncovered_region_id", "")).strip()
+            target_region = regions_by_id.get(target_region_id, {})
+            if target_region_id and target_region_id in suppressed_regions:
                 skipped.append(
                     {
                         "conflict_id": conflict_id,
                         "candidate_id": candidate_id,
-                        "reason": "unknown, ambiguous, or unreachable candidate path",
+                        "target_uncovered_region_id": target_region_id,
+                        "reason": "region_bucket_suppressed",
                     }
                 )
                 continue
+            if target_region_id and target_region_id in used_regions_in_batch and len(regions_by_id) > 1:
+                skipped.append(
+                    {
+                        "conflict_id": conflict_id,
+                        "candidate_id": candidate_id,
+                        "target_uncovered_region_id": target_region_id,
+                        "reason": "duplicate_target_region_in_batch",
+                    }
+                )
+                continue
+            path = _select_candidate_path(candidate_id, conflict_id, path_by_candidate, paths_by_conflict)
+            coverage_guided_fallback = False
+            if path is None:
+                if target_region or not has_any_reachable_path:
+                    # Allow gcov-targeted breakthrough candidates (or fallback when static FSM had
+                    # zero reachable paths, e.g. TinyDTLS) instead of dropping 100% of LLM seeds.
+                    coverage_guided_fallback = True
+                    path = PlannedStatePath(
+                        conflict_id=conflict_id or f"cov_region.{target_region_id or 'monitor'}",
+                        states=[],
+                        messages=[],
+                        required_guards=[],
+                        mutation_points=[],
+                        reachable=True,
+                        reason="coverage-guided monitor candidate without matching static planned path",
+                        candidate_id=candidate_id or f"cov_monitor_{target_region_id or 'fallback'}",
+                    )
+                else:
+                    skipped.append(
+                        {
+                            "conflict_id": conflict_id,
+                            "candidate_id": candidate_id,
+                            "reason": "unknown, ambiguous, or unreachable candidate path",
+                        }
+                    )
+                    continue
             messages = [_candidate_message_text(item) for item in candidate["messages"]]
             messages = [message for message in (_client_seed_message(message, config.protocol) for message in messages) if message]
             if not messages:
                 skipped.append({"conflict_id": conflict_id, "candidate_id": candidate_id, "reason": "empty client-sendable message sequence"})
                 continue
             frontier_match = _frontier_match(messages, dynamic, config.protocol)
-            if frontier_match is not None and not frontier_match.get("matched"):
+            bypass_frontier_for_coverage = bool(
+                target_region and (coverage_guided_fallback or any(_is_raw_seed_message(m) or "\n" in m for m in messages))
+            )
+            if frontier_match is not None and not frontier_match.get("matched") and not bypass_frontier_for_coverage:
                 skipped.append(
                     {
                         "conflict_id": conflict_id,
@@ -443,8 +690,6 @@ class MonitorAgent:
                 )
                 continue
             frontier_key = _candidate_frontier_key(candidate, messages, frontier_match)
-            target_region_id = str(candidate.get("target_uncovered_region_id", "")).strip()
-            target_region = regions_by_id.get(target_region_id, {})
             bucket = _frontier_bucket_status(
                 self._manifest_seeds,
                 frontier_key,
@@ -472,11 +717,41 @@ class MonitorAgent:
                 reachable=True,
                 reason=str(candidate.get("rationale", "")),
             )
-            payload = self.encoder.payload_for_path(payload_path, config.protocol)
+            try:
+                payload, _ = self.encoder._payload_and_ranges(
+                    payload_path.messages,
+                    config.protocol,
+                    payload_path.mutation_points,
+                    context=protocol_context,
+                )
+            except (ValueError, OverflowError) as exc:
+                skipped.append(
+                    {
+                        "conflict_id": conflict_id,
+                        "candidate_id": candidate_id,
+                        "reason": f"protocol encoder error: {exc}",
+                    }
+                )
+                continue
             if not payload:
                 skipped.append({"conflict_id": conflict_id, "candidate_id": candidate_id, "reason": "protocol encoder produced an empty payload"})
                 continue
+            if len(payload) > 65536 or (
+                protocol_profile(config.protocol).binary and not split_wire_messages(payload, config.protocol)
+            ):
+                skipped.append({"conflict_id": conflict_id, "candidate_id": candidate_id, "reason": "malformed_or_oversized_wire_payload"})
+                continue
             payload_sha256 = hashlib.sha256(payload).hexdigest()
+            if payload_sha256 in existing_queue_hashes:
+                skipped.append(
+                    {
+                        "conflict_id": conflict_id,
+                        "candidate_id": candidate_id,
+                        "reason": "duplicate_of_existing_queue_seed",
+                        "payload_sha256": payload_sha256,
+                    }
+                )
+                continue
             if canonical_key in self._generated_keys or payload_sha256 in self._generated_payload_hashes:
                 skipped.append(
                     {
@@ -523,10 +798,12 @@ class MonitorAgent:
                 ),
             }
             written.append(seed_record)
+            if target_region_id:
+                used_regions_in_batch.add(target_region_id)
             self._manifest_seeds.append(seed_record)
             self._manifest_seeds = _dedupe_seed_records(self._manifest_seeds)
             self._write_seed_manifest(config)
-            if len(written) >= config.monitor_agent.max_seed_batch:
+            if len(written) >= batch_limit:
                 return written, skipped
         self._write_seed_manifest(config)
         return written, skipped
@@ -561,6 +838,8 @@ class MonitorAgent:
             retry_after = data.get("coverage_llm_retry_after", {}) if isinstance(data, dict) else {}
             if isinstance(retry_after, dict):
                 self._coverage_llm_retry_after.update({str(key): _as_float(value) for key, value in retry_after.items()})
+            if isinstance(data, dict) and "consecutive_zero_yield_rounds" in data:
+                self._consecutive_zero_yield_rounds = max(0, _as_int(data.get("consecutive_zero_yield_rounds")))
         self._manifest_loaded = True
         self._scan_existing_import_seeds(config)
         return self._seed_manifest(config)
@@ -575,6 +854,7 @@ class MonitorAgent:
             "coverage_llm_calls": dict(sorted(self._coverage_llm_calls.items())),
             "coverage_llm_failures": dict(sorted(self._coverage_llm_failures.items())),
             "coverage_llm_retry_after": dict(sorted(self._coverage_llm_retry_after.items())),
+            "consecutive_zero_yield_rounds": self._consecutive_zero_yield_rounds,
             "seeds": list(self._manifest_seeds),
         }
 
@@ -616,6 +896,7 @@ class MonitorAgent:
             "coverage_llm_calls": dict(sorted(self._coverage_llm_calls.items())),
             "coverage_llm_failures": dict(sorted(self._coverage_llm_failures.items())),
             "coverage_llm_retry_after": dict(sorted(self._coverage_llm_retry_after.items())),
+            "consecutive_zero_yield_rounds": self._consecutive_zero_yield_rounds,
             "seeds": sorted(seed_by_hash.values(), key=lambda item: str(item.get("path", ""))),
         }
         self._manifest_seeds = list(manifest["seeds"])
@@ -678,7 +959,16 @@ class MonitorAgent:
                         coverage.pop(field, None)
                     receipt["source_coverage"] = {**coverage, "artifact": str(source_record)}
                 except (OSError, ValueError, KeyError, TypeError):
-                    receipt["source_coverage"] = {"status": "pending_replay" if receipt.get("executed") else "pending_import"}
+                    if (
+                        receipt.get("processed")
+                        and receipt.get("saved_interesting") is False
+                        and not config.source_coverage.replay_discarded_monitor_imports
+                    ):
+                        receipt["source_coverage"] = {"status": "skipped_discarded_by_aflnet"}
+                    else:
+                        receipt["source_coverage"] = {
+                            "status": "pending_replay" if receipt.get("executed") else "pending_import"
+                        }
             else:
                 receipt["source_coverage"] = {"status": "disabled"}
             seed["execution_receipt"] = receipt
@@ -834,23 +1124,93 @@ def _uncovered_region_context(source_coverage: Any) -> list[dict[str, Any]]:
             if str(item).strip()
         ][:10]
         identity = json.dumps(
-            {"file": file_name, "lines": lines[:40], "branches": branches[:40], "functions": functions},
+            {
+                "file": file_name,
+                "anchor_line": _as_int(region.get("anchor_line", 0)),
+                "lines": lines[:40],
+                "branches": branches[:40],
+                "functions": functions,
+            },
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
+        )
+        partial_lines = sorted(
+            {_as_int(line) for line in region.get("partial_branch_lines", []) if _as_int(line) > 0}
         )
         context.append(
             {
                 "id": "cov_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16],
                 "file": file_name,
-                "uncovered_lines": lines[:40],
-                "uncovered_branch_lines": branches[:40],
+                "region_kind": str(region.get("region_kind", "uncovered_file")),
+                "anchor_line": _as_int(region.get("anchor_line", lines[0] if lines else (branches[0] if branches else 0))),
+                "enclosing_function": str(region.get("enclosing_function", "")),
+                "file_covered_lines": _as_int(region.get("file_covered_lines", 0)),
+                "partial_branch_lines": partial_lines[:20],
+                "uncovered_lines": lines[:30],
+                "uncovered_branch_lines": branches[:30],
                 "uncovered_functions": functions,
                 "missing_count": _as_int(region.get("missing_count", len(set(lines + branches)))),
                 "source_excerpt": str(region.get("source_excerpt", ""))[:4000],
             }
         )
     return context
+
+
+def _compact_source_coverage(source_coverage: Any) -> dict[str, Any]:
+    if not isinstance(source_coverage, dict) or not source_coverage.get("present"):
+        return {"present": False}
+    return {
+        "present": True,
+        "scope": source_coverage.get("scope", "global"),
+        "summary": source_coverage.get("summary", {}),
+        "processed_count": source_coverage.get("processed_count", 0),
+        "failed_count": source_coverage.get("failed_count", 0),
+        "recent_cases": list(source_coverage.get("recent_cases", []))[-8:],
+    }
+
+
+def _region_feedback_context(manifest: dict[str, Any], failure_threshold: int) -> dict[str, Any]:
+    seeds = [seed for seed in manifest.get("seeds", []) if isinstance(seed, dict)] if isinstance(manifest, dict) else []
+    buckets: dict[str, dict[str, Any]] = {}
+    for seed in seeds:
+        region_id = str(seed.get("target_uncovered_region_id", "") or "").strip()
+        if not region_id:
+            continue
+        bucket = buckets.setdefault(
+            region_id,
+            {
+                "region_id": region_id,
+                "seed_count": 0,
+                "processed_count": 0,
+                "saved_interesting_count": 0,
+                "failed_without_new_coverage": 0,
+                "suppressed": False,
+            },
+        )
+        bucket["seed_count"] += 1
+        receipt = seed.get("execution_receipt") if isinstance(seed.get("execution_receipt"), dict) else {}
+        if receipt.get("processed"):
+            bucket["processed_count"] += 1
+            if receipt.get("saved_interesting"):
+                bucket["saved_interesting_count"] += 1
+            else:
+                bucket["failed_without_new_coverage"] += 1
+    for bucket in buckets.values():
+        bucket["suppressed"] = (
+            bucket["saved_interesting_count"] == 0
+            and bucket["failed_without_new_coverage"] >= failure_threshold
+        )
+    ordered = sorted(
+        buckets.values(),
+        key=lambda item: (not bool(item["suppressed"]), -int(item["failed_without_new_coverage"]), str(item["region_id"])),
+    )
+    return {
+        "present": bool(ordered),
+        "failure_threshold": failure_threshold,
+        "suppressed_region_ids": [item["region_id"] for item in ordered if item["suppressed"]],
+        "buckets": ordered[:30],
+    }
 
 
 def _compact_dynamic(dynamic: dict[str, Any]) -> dict[str, Any]:
@@ -887,10 +1247,16 @@ def _execution_frontier_context(dynamic: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(execution_fsm, dict):
         return {"present": False, "candidates": [], "verified_prefixes": []}
     frontier = execution_fsm.get("frontier", {}) if isinstance(execution_fsm.get("frontier"), dict) else {}
+    raw_candidates = [c for c in frontier.get("candidates", []) if isinstance(c, dict)]
+    raw_candidates.sort(
+        key=lambda c: (
+            not bool(c.get("has_new_coverage", False)),
+            -len(c.get("command_sequence", [])),
+            str(c.get("queue_id", "")),
+        )
+    )
     candidates = []
-    for candidate in frontier.get("candidates", [])[:40]:
-        if not isinstance(candidate, dict):
-            continue
+    for candidate in raw_candidates[:16]:
         candidates.append(
             {
                 "queue_id": candidate.get("queue_id", ""),
@@ -904,14 +1270,23 @@ def _execution_frontier_context(dynamic: dict[str, Any]) -> dict[str, Any]:
     return {
         "present": bool(candidates),
         "policy": frontier.get("policy", "mutate only verified queue prefixes"),
-        "verified_prefixes": list(frontier.get("verified_prefixes", []))[:80],
+        "verified_prefixes": list(frontier.get("verified_prefixes", []))[:32],
         "candidates": candidates,
     }
 
 
 def _planned_path_context(planned_paths: list[PlannedStatePath], protocol: str) -> list[dict[str, Any]]:
+    ranked = sorted(
+        planned_paths,
+        key=lambda p: (
+            not (p.reachable and bool(p.messages)),
+            -len(p.required_guards),
+            len(p.messages),
+            p.candidate_id,
+        ),
+    )
     context: list[dict[str, Any]] = []
-    for path in planned_paths[:120]:
+    for path in ranked[:24]:
         client_messages = [message for message in (_client_seed_message(message, protocol) for message in path.messages) if message]
         filtered = [message for message in path.messages if not _client_message(message, protocol)]
         context.append(
@@ -933,6 +1308,8 @@ def _planned_path_context(planned_paths: list[PlannedStatePath], protocol: str) 
 
 
 def _conflict_context(conflicts: list[Conflict]) -> list[dict[str, Any]]:
+    prio = {"P0": 0, "P1": 1, "P2": 2}
+    ranked = sorted(conflicts, key=lambda c: (prio.get(c.priority, 3), -float(c.risk_score or 0.0), c.id))
     return [
         {
             "id": conflict.id,
@@ -945,7 +1322,7 @@ def _conflict_context(conflicts: list[Conflict]) -> list[dict[str, Any]]:
             "fuzzing_strategy": conflict.fuzzing_strategy,
             "risk_score": conflict.risk_score,
         }
-        for conflict in conflicts[:120]
+        for conflict in ranked[:24]
     ]
 
 
@@ -965,7 +1342,7 @@ def _heuristic_seed_templates(planned_paths: list[PlannedStatePath], protocol: s
                     "mutation_points": path.mutation_points,
                 }
             )
-            if len(templates) >= 80:
+            if len(templates) >= 16:
                 return templates
     return templates
 
@@ -1043,7 +1420,7 @@ def _is_raw_seed_message(message: str) -> bool:
 def _previous_seed_context(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     seeds = manifest.get("seeds", []) if isinstance(manifest, dict) else []
     context: list[dict[str, Any]] = []
-    for seed in seeds[-40:]:
+    for seed in seeds[-20:]:
         if not isinstance(seed, dict):
             continue
         context.append(
@@ -1366,17 +1743,24 @@ def _coverage_snapshot(dynamic: dict[str, Any]) -> dict[str, Any]:
 
 
 def _coverage_signature(snapshot: dict[str, Any]) -> tuple[Any, ...]:
+    source_branches = snapshot.get("source_covered_branches", 0)
+    # Exclude volatile queue_count / last_path / hang_count churn so large-queue targets
+    # (e.g. Kamailio) still trigger stagnation when real branch/bitmap/IPSM coverage plateaus.
+    if source_branches > 0:
+        return (
+            snapshot["bitmap_cvg"],
+            snapshot["ipsm_nodes"],
+            snapshot["ipsm_edges"],
+            snapshot["crash_count"],
+            source_branches,
+        )
     return (
         snapshot["paths_total"],
-        snapshot["last_path"],
         snapshot["bitmap_cvg"],
         snapshot["ipsm_nodes"],
         snapshot["ipsm_edges"],
-        snapshot["queue_count"],
         snapshot["crash_count"],
-        snapshot["hang_count"],
-        snapshot.get("source_covered_lines", 0),
-        snapshot.get("source_covered_branches", 0),
+        0,
     )
 
 
@@ -1434,7 +1818,8 @@ def _path_variants(path: PlannedStatePath, protocol: str) -> list[dict[str, Any]
 
 
 def _guard_prefix(protocol: str, guards: str) -> list[str]:
-    if protocol.lower() == "ftp":
+    proto = protocol.lower()
+    if proto == "ftp":
         prefix: list[str] = []
         if any(token in guards for token in ("auth", "login", "authenticated", "user", "password")):
             prefix.extend(["USER", "PASS"])
@@ -1443,15 +1828,33 @@ def _guard_prefix(protocol: str, guards: str) -> list[str]:
         if any(token in guards for token in ("data", "passive", "active", "transfer", "retr", "stor", "list")):
             prefix.extend(["TYPE", "PORT"])
         return prefix
-    if protocol.lower() == "rtsp":
+    if proto == "rtsp":
         prefix = ["OPTIONS"]
         if any(token in guards for token in ("session", "setup", "transport")):
             prefix.append("SETUP")
         return prefix
-    if protocol.lower() == "smtp":
+    if proto == "smtp":
         prefix = ["EHLO"]
         if any(token in guards for token in ("mail", "sender", "recipient", "data")):
             prefix.extend(["MAIL", "RCPT"])
+        return prefix
+    if proto in {"daap-http", "http"}:
+        if any(token in guards for token in ("session", "login", "auth", "database", "playlist")):
+            return ["GET /api/config", "GET /api/outputs"]
+        return ["GET /api/config"]
+    if proto == "sip":
+        if any(token in guards for token in ("dialog", "invite", "ack", "bye", "cancel")):
+            return ["REGISTER", "INVITE"]
+        return ["REGISTER"]
+    if proto in {"tls", "dtls"}:
+        prefix = ["CLIENT_HELLO"]
+        if any(token in guards for token in ("finished", "cipher", "encrypt", "appdata", "key")):
+            prefix.extend(["CLIENT_KEY_EXCHANGE", "CHANGE_CIPHER_SPEC"])
+        return prefix
+    if proto == "ssh":
+        prefix = ["IDENTIFICATION", "SSH_MSG_KEXINIT"]
+        if any(token in guards for token in ("auth", "user", "session", "channel")):
+            prefix.extend(["SSH_MSG_KEXDH_INIT", "SSH_MSG_NEWKEYS", "SSH_MSG_SERVICE_REQUEST"])
         return prefix
     return []
 
@@ -1461,7 +1864,16 @@ def _guard_commands(protocol: str, guards: str) -> list[str]:
         "ftp": ["USER", "PASS", "AUTH", "PBSZ", "PROT", "TYPE", "PORT", "PASV", "LIST", "RETR", "STOR", "CWD"],
         "rtsp": ["OPTIONS", "DESCRIBE", "SETUP", "PLAY", "PAUSE", "TEARDOWN", "GET_PARAMETER"],
         "smtp": ["EHLO", "MAIL", "RCPT", "DATA", "RSET", "QUIT"],
-        "http": ["GET", "HEAD", "POST", "OPTIONS"],
+        "http": ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"],
+        "daap-http": ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        "sip": ["REGISTER", "INVITE", "ACK", "BYE", "CANCEL", "OPTIONS", "SUBSCRIBE", "NOTIFY", "MESSAGE"],
+        "tls": ["CLIENT_HELLO", "CLIENT_KEY_EXCHANGE", "CERTIFICATE", "CHANGE_CIPHER_SPEC", "FINISHED", "ALERT", "CLOSE_NOTIFY"],
+        "dtls": ["CLIENT_HELLO", "CLIENT_KEY_EXCHANGE", "CERTIFICATE", "CERTIFICATE_VERIFY", "CHANGE_CIPHER_SPEC", "FINISHED", "ALERT", "CLOSE_NOTIFY"],
+        "ssh": [
+            "IDENTIFICATION", "SSH_MSG_KEXINIT", "SSH_MSG_KEXDH_INIT", "SSH_MSG_NEWKEYS",
+            "SSH_MSG_SERVICE_REQUEST", "SSH_MSG_USERAUTH_REQUEST",
+            "SSH_MSG_CHANNEL_OPEN", "SSH_MSG_CHANNEL_REQUEST", "SSH_MSG_CHANNEL_DATA", "SSH_MSG_CHANNEL_CLOSE",
+        ],
     }
     commands = protocol_commands.get(protocol.lower(), [])
     selected = [command for command in commands if command.lower() in guards]

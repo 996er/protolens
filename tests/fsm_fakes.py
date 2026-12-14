@@ -12,6 +12,9 @@ class FakeFSMClient:
     provider = "fake"
     model = "fake-fsm"
 
+    def cache_identity(self) -> dict[str, Any]:
+        return {"provider": self.provider, "model": self.model}
+
     def responses_json(
         self,
         *,
@@ -92,8 +95,12 @@ class FakeFSMClient:
                 "repairs": [],
                 "unresolved_transition_indices": [item["transition_index"] for item in payload["transitions"]],
             }
+        elif schema_name == "protolens_impl_scope_decisions":
+            result = self._implementation_scope(payload)
         elif schema_name == "protolens_impl_fsm_assemble":
             result = self._implementation_assembly(payload)
+        elif schema_name in {"protolens_merge_decisions", "protolens_merge_decisions_repair"}:
+            result = self._merge_decisions(payload)
         elif schema_name == "protolens_fsm_merge":
             result = self._merge(payload)
         else:
@@ -118,6 +125,80 @@ class FakeFSMClient:
             "analyzed_files": [item["path"] for item in payload["source_chunk"]["files"]],
             "uncertainties": [],
         }
+
+    def _implementation_scope(self, payload: dict[str, Any]) -> dict[str, Any]:
+        scope_rule = payload["modeling_policy"]["analysis_scope"][0]
+        return {
+            "decisions": [
+                {
+                    "fact_id": fact["id"],
+                    "decision": "include",
+                    "scope_rule": scope_rule,
+                    "rationale": "Fake scope decision retaining implementation fact.",
+                    "evidence_ids": [fact["evidence_ids"][0]],
+                }
+                for fact in payload["transition_facts"]
+            ]
+        }
+
+    def _merge_decisions(self, payload: dict[str, Any]) -> dict[str, Any]:
+        records: list[dict[str, Any]] = []
+        for job in payload["records"]:
+            task = job["task"]
+            record_id = job["record_id"]
+            candidates = job["candidates"]
+            if task == "state":
+                query_name = job["query"]["name"]
+                matches = [item["id"] for item in candidates if item["name"] == query_name]
+                unrelated = [item["id"] for item in candidates if item["name"] != query_name]
+                records.append({
+                    "record_id": record_id,
+                    "assessment": "complete",
+                    "matches": matches,
+                    "differences": [],
+                    "unrelated_ids": unrelated,
+                    "uncertain_ids": [],
+                    "rationale": "Matched states with identical names.",
+                })
+            elif task == "transition":
+                records.append({
+                    "record_id": record_id,
+                    "assessment": "complete",
+                    "matches": [],
+                    "differences": [],
+                    "unrelated_ids": [item["id"] for item in candidates],
+                    "uncertain_ids": [],
+                    "rationale": "Kept specification and implementation transitions distinct for test coverage.",
+                })
+            elif task == "unmatched_impl":
+                unsupported = job.get("evidence_constraints", {}).get("unsupported_unmatched_finding")
+                records.append({
+                    "record_id": record_id,
+                    "assessment": "uncertain" if unsupported else "complete",
+                    "matches": [],
+                    "differences": [] if unsupported else [
+                        {
+                            "candidate_id": None,
+                            "kind": "extra_transition",
+                            "severity": "P0",
+                            "rationale": "Fake implementation-only behavior for pipeline testing.",
+                        }
+                    ],
+                    "unrelated_ids": [],
+                    "uncertain_ids": [],
+                    "rationale": "Deferred without evidence." if unsupported else "Confirmed implementation-only transition.",
+                })
+            else:
+                records.append({
+                    "record_id": record_id,
+                    "assessment": "uncertain",
+                    "matches": [],
+                    "differences": [],
+                    "unrelated_ids": [],
+                    "uncertain_ids": [],
+                    "rationale": "Deferred unmatched specification transition in fake merger.",
+                })
+        return {"records": records}
 
     def _implementation_assembly(self, payload: dict[str, Any]) -> dict[str, Any]:
         facts = payload["transition_facts"]

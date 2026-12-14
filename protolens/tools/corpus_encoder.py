@@ -7,11 +7,94 @@ from pathlib import Path
 from typing import Any
 import hashlib
 import json
+import re
 
 from protolens.fsm.fsm_model import PlannedStatePath, SeedIntent
 from protolens.utils.client_messages import PROTOCOL_METHODS, client_seed_message
 from protolens.protocols import normalize_protocol, protocol_profile
-from protolens.tools.wire_protocols import encode_binary
+from protolens.tools.wire_protocols import encode_binary, split_wire_messages
+
+_PROTOLENS_GENERATED_MARKERS = (
+    "_seed__",
+    "_fsm_divergence__",
+    "_asr_conflict__",
+    "_cross_layer_contamination__",
+    "_unvalidated_hypothesis__",
+    "_fallback.raw",
+)
+_FRAMED_TEXT_PROTOCOLS = {"http", "daap-http", "rtsp", "sip"}
+
+
+def list_base_corpus_files(corpus_dir: Path | None) -> list[Path]:
+    """Return existing non-ProtoLens seed files inside corpus_dir."""
+    if corpus_dir is None or not corpus_dir.is_dir():
+        return []
+    result: list[Path] = []
+    for path in sorted(corpus_dir.iterdir()):
+        if not path.is_file() or path.name.startswith((".", "README")):
+            continue
+        if path.name.startswith("id_") and any(marker in path.name for marker in _PROTOLENS_GENERATED_MARKERS):
+            continue
+        result.append(path)
+    return result
+
+
+def extract_corpus_context(corpus_dir: Path | None, protocol: str) -> dict[str, str]:
+    """Extract target-specific protocol identity hints (e.g., SIP AoR) from existing base seeds."""
+    context: dict[str, str] = {}
+    proto = normalize_protocol(protocol)
+    if proto != "sip":
+        return context
+    for path in list_base_corpus_files(corpus_dir):
+        try:
+            text = path.read_bytes()[:4096].decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        m_from = re.search(r"(?im)^(?:From|f)\s*:\s*[^<\r\n]*<(?P<uri>sips?:[^>;\r\n]+)>", text)
+        if m_from:
+            uri = m_from.group("uri").strip()
+            context["sip_from_uri"] = uri
+            if "@" in uri:
+                user_part, host_part = uri.split(":", 1)[1].split("@", 1)
+                context["sip_user"] = user_part
+                context["sip_domain"] = host_part.split(":", 1)[0]
+            break
+    return context
+
+
+def extract_base_seed_prefixes(
+    corpus_dir: Path | None,
+    protocol: str,
+    *,
+    max_seeds: int = 4,
+    max_messages: int = 8,
+) -> list[list[str]]:
+    """Extract verified wire-level message prefixes from existing corpus base seeds."""
+    proto = normalize_protocol(protocol)
+    prefixes: list[list[str]] = []
+    seen: set[tuple[str, ...]] = set()
+    for path in list_base_corpus_files(corpus_dir)[:max_seeds]:
+        try:
+            payload = path.read_bytes()
+        except OSError:
+            continue
+        if not payload:
+            continue
+        chunks = split_wire_messages(payload, proto)
+        if not chunks:
+            continue
+        encoded_msgs: list[str] = []
+        for chunk in chunks[:max_messages]:
+            if not chunk or len(chunk) > 8192:
+                continue
+            encoded_msgs.append("raw-b64:" + base64.b64encode(chunk).decode("ascii"))
+        if not encoded_msgs:
+            continue
+        key = tuple(encoded_msgs)
+        if key not in seen:
+            seen.add(key)
+            prefixes.append(encoded_msgs)
+    return prefixes
 
 
 class CorpusEncoder:
@@ -66,6 +149,7 @@ class CorpusEncoder:
         *,
         managed_manifest: Path | None = None,
         seed_manifest_path: Path | None = None,
+        max_seeds: int | None = None,
     ) -> dict[str, Any]:
         corpus_dir.mkdir(parents=True, exist_ok=True)
         if managed_manifest is None:
@@ -74,11 +158,20 @@ class CorpusEncoder:
         else:
             _remove_manifest_entries(corpus_dir, managed_manifest)
 
+        existing_base_files = list_base_corpus_files(corpus_dir)
+        protocol_context = extract_corpus_context(corpus_dir, protocol)
+
+        # Rank intents by priority and variant diversity when a cap is requested so high-value
+        # seeds are kept first instead of flooding slow targets with redundant baseline probes.
+        ordered_intents = list(intents)
+        if max_seeds is not None and max_seeds > 0 and len(ordered_intents) > max_seeds:
+            ordered_intents = _rank_intents_for_budget(ordered_intents)
+
         entries: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
         entry_by_payload: dict[str, dict[str, Any]] = {}
         generated_files: list[str] = []
-        for intent in intents:
+        for intent in ordered_intents:
             if not intent.reachable or not intent.messages:
                 skipped.append({"seed_id": intent.seed_id, "reason": "unreachable or empty messages"})
                 continue
@@ -86,7 +179,16 @@ class CorpusEncoder:
             if not messages:
                 skipped.append({"seed_id": intent.seed_id, "reason": "no client-send protocol messages after filtering"})
                 continue
-            payload, byte_ranges = self._payload_and_ranges(messages, protocol, intent.mutation_points)
+            try:
+                payload, byte_ranges = self._payload_and_ranges(
+                    messages,
+                    protocol,
+                    intent.mutation_points,
+                    context=protocol_context,
+                )
+            except (ValueError, OverflowError) as exc:
+                skipped.append({"seed_id": intent.seed_id, "reason": f"encoding error: {exc}"})
+                continue
             if not payload:
                 skipped.append({"seed_id": intent.seed_id, "reason": "protocol encoder produced an empty payload"})
                 continue
@@ -106,6 +208,16 @@ class CorpusEncoder:
                         "payload_sha256": payload_sha256,
                         "physical_seed_id": physical.get("seed_id", ""),
                         "physical_seed_file": physical.get("seed_file", ""),
+                    }
+                )
+                continue
+            if max_seeds is not None and max_seeds > 0 and len(entries) >= max_seeds:
+                skipped.append(
+                    {
+                        "seed_id": intent.seed_id,
+                        "conflict_id": intent.conflict_id,
+                        "variant": intent.variant,
+                        "reason": "seed_budget_cap",
                     }
                 )
                 continue
@@ -139,7 +251,7 @@ class CorpusEncoder:
             entries.append(entry)
             entry_by_payload[payload_sha256] = entry
 
-        if not entries:
+        if not entries and not existing_base_files:
             fallback = corpus_dir / "id_000000_fallback.raw"
             payload = _fallback_request(protocol)
             fallback.write_bytes(payload)
@@ -292,16 +404,19 @@ class CorpusEncoder:
         artifact_dir: Path,
         *,
         replanning_plan: dict[str, object] | None = None,
+        corpus_dir: Path | None = None,
     ) -> dict[str, object]:
         artifact_dir.mkdir(parents=True, exist_ok=True)
         entries: list[dict[str, object]] = []
         replanned = _replanned_seed_scores(replanning_plan)
+        seen_files: set[str] = set()
         for seed in seed_manifest.get("entries", []):
             if not isinstance(seed, dict):
                 continue
             base_weight = _seed_weight(seed)
             replanned_score = replanned.get(str(seed.get("seed_id", "")))
             weight = _merge_replanned_weight(base_weight, replanned_score)
+            seen_files.add(str(seed["seed_file"]))
             entries.append(
                 {
                     "seed_file": seed["seed_file"],
@@ -321,6 +436,30 @@ class CorpusEncoder:
                         "weighted from seed intent priority, variant, guards, mutation byte ranges, "
                         "and previous closed-loop replanning score when present"
                     ),
+                }
+            )
+        # Protect pre-existing benchmark base seeds from energy starvation when ProtoLens adds
+        # uncalibrated directed seeds into the same corpus directory.
+        for base_file in list_base_corpus_files(corpus_dir):
+            if base_file.name in seen_files:
+                continue
+            seen_files.add(base_file.name)
+            entries.append(
+                {
+                    "seed_file": base_file.name,
+                    "seed_id": f"base_corpus::{base_file.name}",
+                    "conflict_id": "base_corpus",
+                    "family_id": "base_corpus",
+                    "variant": "existing_base_corpus",
+                    "weight": 160,
+                    "base_weight": 160,
+                    "replanned_score": None,
+                    "mutation_points": [],
+                    "byte_ranges": [],
+                    "messages": [],
+                    "required_guards": [],
+                    "coalesced_intents": [],
+                    "reason": "preserve mutation energy on pre-existing verified benchmark base seeds",
                 }
             )
         if not entries:
@@ -354,7 +493,14 @@ class CorpusEncoder:
     def payload_for_path(self, path: PlannedStatePath, protocol: str) -> bytes:
         return self._payload_for_path(path, protocol)
 
-    def _encode_message(self, message: str, protocol: str, sequence: int) -> bytes:
+    def _encode_message(
+        self,
+        message: str,
+        protocol: str,
+        sequence: int,
+        *,
+        context: dict[str, str] | None = None,
+    ) -> bytes:
         # AFLNet 自己按 CRLF/协议边界切分 seed，不能添加 replay 工具使用的长度前缀。
         normalized = client_seed_message(message, protocol)
         if normalized is None:
@@ -366,12 +512,18 @@ class CorpusEncoder:
         if protocol_profile(protocol).binary:
             return encode_binary(normalized, protocol, sequence)
         if "\n" in normalized:
-            return normalized.encode("utf-8")
-        request = _message_to_request(normalized, protocol, sequence)
+            return _normalize_multiline_text_request(normalized, protocol).encode("utf-8", errors="replace")
+        request = _message_to_request(normalized, protocol, sequence, context=context)
         return request.encode("utf-8", errors="replace")
 
-    def _payload_for_path(self, path: PlannedStatePath, protocol: str) -> bytes:
-        payload, _ = self._payload_and_ranges(path.messages, protocol, path.mutation_points)
+    def _payload_for_path(
+        self,
+        path: PlannedStatePath,
+        protocol: str,
+        *,
+        context: dict[str, str] | None = None,
+    ) -> bytes:
+        payload, _ = self._payload_and_ranges(path.messages, protocol, path.mutation_points, context=context)
         return payload
 
     def _payload_and_ranges(
@@ -379,13 +531,24 @@ class CorpusEncoder:
         messages: list[str],
         protocol: str,
         mutation_points: list[int],
+        *,
+        context: dict[str, str] | None = None,
     ) -> tuple[bytes, list[dict[str, Any]]]:
+        proto = normalize_protocol(protocol)
+        effective_messages = list(messages)
+        effective_mutation_points = list(mutation_points)
+        # SSH servers immediately close connections ("Protocol mismatch") unless the client
+        # sends its SSH-2.0 identification banner first.
+        if proto == "ssh" and effective_messages and not _starts_with_ssh_banner(effective_messages[0]):
+            effective_messages.insert(0, "IDENTIFICATION")
+            effective_mutation_points = [item + 1 for item in effective_mutation_points if item >= 0]
+
         chunks: list[bytes] = []
         byte_ranges: list[dict[str, Any]] = []
         offset = 0
-        mutation_set = {item for item in mutation_points if item >= 0}
-        for index, message in enumerate(messages):
-            encoded = self._encode_message(message, protocol, sequence=index + 1)
+        mutation_set = {item for item in effective_mutation_points if item >= 0}
+        for index, message in enumerate(effective_messages):
+            encoded = self._encode_message(message, protocol, sequence=index + 1, context=context)
             if not encoded:
                 continue
             chunks.append(encoded)
@@ -396,7 +559,38 @@ class CorpusEncoder:
         return b"".join(chunks), byte_ranges
 
 
-def _message_to_request(message: str, protocol: str, sequence: int = 1) -> str:
+def _starts_with_ssh_banner(message: str) -> bool:
+    raw = _raw_message_bytes(message)
+    if raw is not None:
+        return raw.startswith(b"SSH-")
+    head = str(message).strip().split()[0].upper() if str(message).strip() else ""
+    return head in {"IDENTIFICATION", "VERSION"}
+
+
+def _normalize_multiline_text_request(message: str, protocol: str) -> str:
+    """Normalize line endings and ensure AFLNet message boundary terminators."""
+    # Unify LF -> CRLF without doubling existing CRLF.
+    normalized = message.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+    if protocol in _FRAMED_TEXT_PROTOCOLS:
+        if "\r\n\r\n" not in normalized:
+            # Header-only request missing trailing blank line -> append \r\n\r\n so the next
+            # concatenated request starts cleanly after CRLF (required by AFLNet extract_requests_*).
+            normalized = normalized.rstrip("\r\n") + "\r\n\r\n"
+        elif protocol == "sip" and not normalized.endswith("\r\n"):
+            # AFLNet extract_requests_sip requires \r\n immediately before the next SIP method.
+            normalized += "\r\n"
+    elif not normalized.endswith("\r\n"):
+        normalized += "\r\n"
+    return normalized
+
+
+def _message_to_request(
+    message: str,
+    protocol: str,
+    sequence: int = 1,
+    *,
+    context: dict[str, str] | None = None,
+) -> str:
     protocol = normalize_protocol(protocol)
     raw = _raw_message_bytes(message)
     if raw is not None:
@@ -405,19 +599,40 @@ def _message_to_request(message: str, protocol: str, sequence: int = 1) -> str:
     flags = _directives(message)
     directives = _directive_values(message)
     argument = _argument_text(message)
+    ctx = context or {}
     if protocol == "sip":
-        target = directives.get("uri") or directives.get("target") or (argument if argument.startswith("sip:") else "sip:127.0.0.1")
-        contact = directives.get("contact", "sip:protolens@127.0.0.1:5061")
+        default_user = ctx.get("sip_user") or "protolens"
+        default_domain = ctx.get("sip_domain") or "127.0.0.1"
+        default_from_uri = ctx.get("sip_from_uri") or f"sip:{default_user}@{default_domain}"
+        if method == "REGISTER":
+            default_target = f"sip:{default_domain}"
+            default_to = default_from_uri
+        else:
+            default_target = default_from_uri
+            default_to = default_from_uri
+        target = directives.get("uri") or directives.get("target") or (argument if argument.lower().startswith(("sip:", "sips:")) else default_target)
+        to_uri = directives.get("to") or (target if method != "REGISTER" else default_to)
+        contact = directives.get("contact", f"sip:{default_user}@127.0.0.1:5061")
         body = directives.get("body", "")
-        return (
-            f"{method} {target} SIP/2.0\r\n"
-            f"Via: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-protolens-{sequence};rport\r\n"
-            "Max-Forwards: 70\r\n"
-            "From: <sip:protolens@127.0.0.1>;tag=protolens\r\n"
-            f"To: <{target}>\r\nCall-ID: protolens@127.0.0.1\r\n"
-            f"CSeq: {sequence} {method}\r\nContact: <{contact}>\r\n"
-            f"Content-Length: {len(body.encode('utf-8'))}\r\n\r\n{body}"
-        )
+        from_tag = "stale-tag" if "stale-session" in flags else ("!!!!" if "malformed" in flags else "protolens")
+        call_id = "bad@call@id" if "malformed" in flags else f"protolens-{default_user}@127.0.0.1"
+        headers = [f"{method} {target} SIP/2.0"]
+        if "omit-via" not in flags:
+            branch = "badbranch" if "malformed" in flags else f"z9hG4bK-protolens-{sequence}"
+            headers.append(f"Via: SIP/2.0/UDP 127.0.0.1:5061;branch={branch};rport")
+        headers.append("Max-Forwards: 70")
+        headers.append(f"From: <{default_from_uri}>;tag={from_tag}")
+        if "stale-session" in flags:
+            headers.append(f"To: <{to_uri}>;tag=deadbeef")
+        else:
+            headers.append(f"To: <{to_uri}>")
+        if "omit-call-id" not in flags:
+            headers.append(f"Call-ID: {call_id}")
+        headers.append(f"CSeq: {sequence} {method}")
+        if "omit-contact" not in flags:
+            headers.append(f"Contact: <{contact}>")
+        headers.append(f"Content-Length: {len(body.encode('utf-8'))}")
+        return "\r\n".join(headers) + f"\r\n\r\n{body}"
     if protocol.lower() == "rtsp":
         target = directives.get("target") or directives.get("uri") or "rtsp://127.0.0.1:8554/protolens"
         if argument and (argument.startswith("rtsp://") or argument.startswith("/")):
@@ -454,7 +669,16 @@ def _message_to_request(message: str, protocol: str, sequence: int = 1) -> str:
             arguments = {**arguments, method: "%%%PROTO%%%"}
         return f"{method} {arguments.get(method, '')}".rstrip() + "\r\n"
     if protocol.lower() in {"http", "daap-http"}:
-        target = directives.get("path") or directives.get("target") or (argument if argument.startswith("/") else "/protolens")
+        default_target = "/api/config" if protocol.lower() == "daap-http" else "/"
+        raw_target = directives.get("path") or directives.get("target") or (argument if argument.startswith("/") else default_target)
+        # Never emit whitespace inside an HTTP request-target (which causes immediate 400 Bad Request).
+        target = raw_target.split()[0] if raw_target.split() else default_target
+        if "stale-session" in flags:
+            sep = "&" if "?" in target else "?"
+            target = f"{target}{sep}session-id=999999"
+        elif "malformed" in flags:
+            sep = "&" if "?" in target else "?"
+            target = f"{target}{sep}expression=%28artist+is+%22%25%25%22%29"
         host = directives.get("host") or "127.0.0.1"
         body = directives.get("body", "")
         headers = f"Host: {host}\r\nConnection: keep-alive\r\n"
@@ -541,9 +765,37 @@ def _queue_weight(path: PlannedStatePath, mutation_points: list[int]) -> int:
     return max(50, min(400, weight))
 
 
+def _rank_intents_for_budget(intents: list[SeedIntent]) -> list[SeedIntent]:
+    """Order intents so seed-anchored, guard-variant, and high-priority seeds survive budget caps."""
+    variant_rank = {
+        "seed_anchored_conflict_probe": 0,
+        "seed_anchored_guard_perturbation": 1,
+        "missing_guard_material": 2,
+        "stale_session_value": 3,
+        "malformed_guard_field": 4,
+        "wrong_message_order": 5,
+        "direct_divergent_trigger": 6,
+        "duplicate_boundary_message": 7,
+        "recovery_after_error": 8,
+        "baseline_valid_prefix": 9,
+    }
+    return sorted(
+        intents,
+        key=lambda item: (
+            variant_rank.get(item.variant, 10),
+            -int(item.priority),
+            -len(item.messages),
+            item.seed_id,
+        ),
+    )
+
+
 def _seed_weight(seed: dict[str, Any]) -> int:
-    weight = int(seed.get("priority") or 100)
+    reason = str(seed.get("reason", "")).lower()
     variant = str(seed.get("variant", ""))
+    calibrated = "response_accepted" in reason
+    anchored = variant.startswith("seed_anchored_")
+    weight = int(seed.get("priority") or 100)
     if variant in {"missing_guard_material", "stale_session_value", "malformed_guard_field"}:
         weight += 60
     elif variant in {"direct_divergent_trigger", "wrong_message_order"}:
@@ -552,7 +804,12 @@ def _seed_weight(seed: dict[str, Any]) -> int:
         weight += 30
     if seed.get("required_guards"):
         weight += 15 * len(seed.get("required_guards", []))
-    return max(50, min(600, weight))
+    if calibrated:
+        return max(50, min(400, weight))
+    if anchored:
+        return max(110, min(150, 110 + (weight - 100) // 10))
+    # Cap uncalibrated static seeds so they never starve pre-existing verified benchmark seeds.
+    return max(95, min(130, 100 + max(0, weight - 100) // 15))
 
 
 def _replanned_seed_scores(replanning_plan: dict[str, object] | None) -> dict[str, int]:

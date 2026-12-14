@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+import bisect
 import fcntl
 import gzip
 import hashlib
@@ -421,8 +422,17 @@ class SourceCoverageCollector:
                     receipt = json.loads((import_dir / ".processed" / path.name).read_text())
                 except (OSError, ValueError):
                     continue
-                # Replays describe executed imports, including those AFLNet discarded.
-                if isinstance(receipt, dict) and receipt.get("executed") is True:
+                # Skip gcov replay for monitor imports that AFLNet already discarded as uninteresting
+                # (zero new edges / zero new IPSM state) unless explicitly requested, saving heavy
+                # target-restart and gcov parsing overhead.
+                if (
+                    isinstance(receipt, dict)
+                    and receipt.get("executed") is True
+                    and (
+                        self.settings.replay_discarded_monitor_imports
+                        or receipt.get("saved_interesting") is not False
+                    )
+                ):
                     paths.append((path, "monitor_import"))
         for path, origin in paths:
             if path.is_symlink() or not path.is_file() or path.name.startswith("."):
@@ -513,21 +523,133 @@ class SourceCoverageCollector:
                                                "files": self._with_summaries(self.state["files"])})
         regions = []
         for name, file in self.state["files"].items():
-            missed_lines = [int(line) for line, count in file["lines"].items() if count == 0]
-            missed_branches = sorted({b["line"] for b in file["branches"].values() if b["count"] == 0})
+            hit_lines = sorted(int(line) for line, count in file["lines"].items() if count > 0)
+            missed_lines = sorted(int(line) for line, count in file["lines"].items() if count == 0)
+            branch_stats: dict[int, list[int]] = {}
+            for branch in file["branches"].values():
+                ln = int(branch["line"])
+                branch_stats.setdefault(ln, []).append(int(branch["count"]))
+            partial_branch_lines = sorted(
+                ln for ln, counts in branch_stats.items() if any(c > 0 for c in counts) and any(c == 0 for c in counts)
+            )
+            missed_branches = sorted(ln for ln, counts in branch_stats.items() if any(c == 0 for c in counts))
             locations = sorted(set(missed_lines + missed_branches))
-            if locations:
-                try:
-                    source = (self.settings.source_root / name).read_text(encoding="utf-8", errors="replace").splitlines()
-                except OSError:
-                    source = []
-                line = locations[0]
-                regions.append({"file": name, "uncovered_lines": sorted(missed_lines)[:40],
-                                "uncovered_branch_lines": missed_branches[:40],
-                                "uncovered_functions": [f["name"] for f in file["functions"].values() if f["count"] == 0][:10],
-                                "source_excerpt": "\n".join(f"{i+1}: {source[i]}" for i in range(max(0, line-4), min(len(source), line+4))),
-                                "missing_count": len(locations)})
-        regions.sort(key=lambda region: (-len(region["uncovered_branch_lines"]), -region["missing_count"], region["file"]))
+            if not locations:
+                continue
+            try:
+                source = (self.settings.source_root / name).read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                source = []
+            executed_funcs = sorted(
+                (int(f["line"]), str(f["name"]))
+                for f in file["functions"].values()
+                if int(f.get("count", 0)) > 0 and str(f.get("name", "")).strip()
+            )
+            uncovered_funcs = [
+                str(f["name"]) for f in file["functions"].values()
+                if int(f.get("count", 0)) == 0 and str(f.get("name", "")).strip()
+            ][:10]
+
+            def _enclosing_func(target_line: int) -> str:
+                if not executed_funcs:
+                    return ""
+                idx = bisect.bisect_right(executed_funcs, (target_line, "\uffff")) - 1
+                return executed_funcs[idx][1] if idx >= 0 else ""
+
+            if partial_branch_lines:
+                # Emit up to 3 spatially separated partial-branch frontier clusters per executed file
+                # so single-file/monolithic targets (e.g. dtls.c, statem_srvr.c) expose multiple
+                # orthogonal, proven-reachable guard targets instead of dead 0%-covered files.
+                clusters: list[int] = []
+                for ln in partial_branch_lines:
+                    if not clusters or ln - clusters[-1] >= 25:
+                        clusters.append(ln)
+                    if len(clusters) >= 3:
+                        break
+                for anchor in clusters:
+                    lo, hi = max(0, anchor - 13), min(len(source), anchor + 12)
+                    nearby_missed_lines = [ln for ln in missed_lines if anchor - 20 <= ln <= anchor + 20][:40]
+                    nearby_missed_branches = [ln for ln in missed_branches if anchor - 20 <= ln <= anchor + 20][:40]
+                    nearby_partial = [ln for ln in partial_branch_lines if anchor - 20 <= ln <= anchor + 20][:40]
+                    enclosing = _enclosing_func(anchor)
+                    excerpt = "\n".join(
+                        f"{i + 1}: {source[i]}" + ("  /* <-- PARTIAL BRANCH GUARD */" if (i + 1) == anchor else "")
+                        for i in range(lo, hi)
+                    )
+                    regions.append(
+                        {
+                            "file": name,
+                            "region_kind": "partial_branch_frontier",
+                            "anchor_line": anchor,
+                            "enclosing_function": enclosing,
+                            "file_covered_lines": len(hit_lines),
+                            "partial_branch_lines": nearby_partial or [anchor],
+                            "uncovered_lines": nearby_missed_lines or missed_lines[:40],
+                            "uncovered_branch_lines": nearby_missed_branches or [anchor],
+                            "uncovered_functions": ([enclosing] if enclosing else []) + uncovered_funcs[:5],
+                            "source_excerpt": excerpt,
+                            "missing_count": len(locations),
+                        }
+                    )
+            elif hit_lines:
+                # Partially covered file without branch data: pick the missed line nearest an executed line.
+                def _dist_to_hit(ln: int) -> int:
+                    pos = bisect.bisect_left(hit_lines, ln)
+                    best = 10**9
+                    if pos < len(hit_lines):
+                        best = min(best, abs(hit_lines[pos] - ln))
+                    if pos > 0:
+                        best = min(best, abs(ln - hit_lines[pos - 1]))
+                    return best
+
+                anchor = min(missed_branches or locations, key=_dist_to_hit)
+                lo, hi = max(0, anchor - 10), min(len(source), anchor + 10)
+                enclosing = _enclosing_func(anchor)
+                regions.append(
+                    {
+                        "file": name,
+                        "region_kind": "covered_file_frontier",
+                        "anchor_line": anchor,
+                        "enclosing_function": enclosing,
+                        "file_covered_lines": len(hit_lines),
+                        "partial_branch_lines": [],
+                        "uncovered_lines": [ln for ln in missed_lines if anchor - 20 <= ln <= anchor + 20][:40] or missed_lines[:40],
+                        "uncovered_branch_lines": [ln for ln in missed_branches if anchor - 20 <= ln <= anchor + 20][:40] or missed_branches[:40],
+                        "uncovered_functions": uncovered_funcs,
+                        "source_excerpt": "\n".join(f"{i + 1}: {source[i]}" for i in range(lo, hi)),
+                        "missing_count": len(locations),
+                    }
+                )
+            else:
+                anchor = locations[0]
+                lo, hi = max(0, anchor - 4), min(len(source), anchor + 4)
+                regions.append(
+                    {
+                        "file": name,
+                        "region_kind": "uncovered_file",
+                        "anchor_line": anchor,
+                        "enclosing_function": "",
+                        "file_covered_lines": 0,
+                        "partial_branch_lines": [],
+                        "uncovered_lines": missed_lines[:40],
+                        "uncovered_branch_lines": missed_branches[:40],
+                        "uncovered_functions": uncovered_funcs,
+                        "source_excerpt": "\n".join(f"{i + 1}: {source[i]}" for i in range(lo, hi)),
+                        "missing_count": len(locations),
+                    }
+                )
+        tier_rank = {"partial_branch_frontier": 0, "covered_file_frontier": 1, "uncovered_file": 2}
+        regions.sort(
+            key=lambda region: (
+                tier_rank.get(str(region.get("region_kind", "uncovered_file")), 2),
+                -len(region.get("partial_branch_lines", [])),
+                -min(int(region.get("file_covered_lines", 0)), 100),
+                -len(region["uncovered_branch_lines"]),
+                -region["missing_count"],
+                region["file"],
+                int(region.get("anchor_line", 0)),
+            )
+        )
         self.store.write_json("feedback.json", {"present": True, "scope": "global", "basis": "independent gcov target; line/branch coverage, not AFL bitmap edges",
                              "source_root": str(self.settings.source_root), "summary": _summary(self.state["files"]),
                              "processed_count": len(history), "failed_count": sum(h["status"] == "failed" for h in history),

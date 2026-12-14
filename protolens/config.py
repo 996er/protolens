@@ -73,23 +73,36 @@ class AFLNetMonitorConfig:
     interval_seconds: float = 30.0
     stagnation_seconds: float = 300.0
     min_exec_delta: int = 1000
-    max_seed_batch: int = 8
+    max_seed_batch: int = 3
     max_llm_calls_per_stagnation_signature: int = 1
     max_llm_failures_per_stagnation_signature: int = 3
     frontier_failure_threshold: int = 3
+    region_failure_threshold: int = 2
     llm_failure_backoff_seconds: float = 120.0
     import_dir: Path | None = None
+    llm_model: str | None = None
+    llm_retries: int | None = None
+    periodic_trigger_seconds: float = 0.0
+    signature_cooldown_seconds: float = 0.0
+    yield_backoff_factor: float = 2.0
+    max_yield_backoff_seconds: float = 3600.0
+    skip_when_pending_imports: bool = True
+    max_zero_yield_consecutive_rounds: int = 0
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None, base_dir: Path | None = None) -> "AFLNetMonitorConfig":
         data = data or {}
         import_dir_value = data.get("import_dir")
+        llm_model_raw = data.get("llm_model")
+        llm_model = str(llm_model_raw).strip() if llm_model_raw is not None and str(llm_model_raw).strip() else None
+        llm_retries_raw = data.get("llm_retries")
+        llm_retries = int(llm_retries_raw) if llm_retries_raw is not None else None
         return cls(
             enabled=bool(data.get("enabled", True)),
             interval_seconds=float(data.get("interval_seconds", 30.0)),
             stagnation_seconds=float(data.get("stagnation_seconds", 300.0)),
             min_exec_delta=int(data.get("min_exec_delta", 1000)),
-            max_seed_batch=int(data.get("max_seed_batch", 8)),
+            max_seed_batch=int(data.get("max_seed_batch", 3)),
             max_llm_calls_per_stagnation_signature=int(
                 data.get("max_llm_calls_per_stagnation_signature", 1)
             ),
@@ -97,8 +110,17 @@ class AFLNetMonitorConfig:
                 data.get("max_llm_failures_per_stagnation_signature", 3)
             ),
             frontier_failure_threshold=int(data.get("frontier_failure_threshold", 3)),
+            region_failure_threshold=int(data.get("region_failure_threshold", 2)),
             llm_failure_backoff_seconds=float(data.get("llm_failure_backoff_seconds", 120.0)),
             import_dir=_resolve_path(base_dir or Path.cwd(), import_dir_value) if import_dir_value else None,
+            llm_model=llm_model,
+            llm_retries=llm_retries,
+            periodic_trigger_seconds=float(data.get("periodic_trigger_seconds", 0.0)),
+            signature_cooldown_seconds=float(data.get("signature_cooldown_seconds", 0.0)),
+            yield_backoff_factor=float(data.get("yield_backoff_factor", 2.0)),
+            max_yield_backoff_seconds=float(data.get("max_yield_backoff_seconds", 3600.0)),
+            skip_when_pending_imports=bool(data.get("skip_when_pending_imports", True)),
+            max_zero_yield_consecutive_rounds=int(data.get("max_zero_yield_consecutive_rounds", 0)),
         )
 
 
@@ -312,6 +334,7 @@ class SourceCoverageConfig:
     http_port: int = 0
     max_monitor_regions: int = 20
     include_monitor_imports: bool = True
+    replay_discarded_monitor_imports: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None, base_dir: Path) -> "SourceCoverageConfig":
@@ -521,6 +544,20 @@ class ProtoLensConfig:
             raise ValueError("monitor_agent.max_llm_calls_per_stagnation_signature must be positive")
         if self.monitor_agent.frontier_failure_threshold <= 0:
             raise ValueError("monitor_agent.frontier_failure_threshold must be positive")
+        if self.monitor_agent.region_failure_threshold <= 0:
+            raise ValueError("monitor_agent.region_failure_threshold must be positive")
+        if self.monitor_agent.llm_retries is not None and self.monitor_agent.llm_retries < 0:
+            raise ValueError("monitor_agent.llm_retries must be non-negative")
+        if self.monitor_agent.periodic_trigger_seconds < 0:
+            raise ValueError("monitor_agent.periodic_trigger_seconds must be non-negative")
+        if self.monitor_agent.signature_cooldown_seconds < 0:
+            raise ValueError("monitor_agent.signature_cooldown_seconds must be non-negative")
+        if self.monitor_agent.yield_backoff_factor < 1.0:
+            raise ValueError("monitor_agent.yield_backoff_factor must be >= 1.0")
+        if self.monitor_agent.max_yield_backoff_seconds < 0:
+            raise ValueError("monitor_agent.max_yield_backoff_seconds must be non-negative")
+        if self.monitor_agent.max_zero_yield_consecutive_rounds < 0:
+            raise ValueError("monitor_agent.max_zero_yield_consecutive_rounds must be non-negative")
         if self.transport_harness.timeout_seconds <= 0:
             raise ValueError("transport_harness.timeout_seconds must be positive")
         if self.transport_harness.max_actions < 0:
@@ -571,6 +608,8 @@ class ProtoLensConfig:
             )
         if not isinstance(self.source_coverage.include_monitor_imports, bool):
             raise ValueError("source_coverage.include_monitor_imports must be a boolean")
+        if not isinstance(self.source_coverage.replay_discarded_monitor_imports, bool):
+            raise ValueError("source_coverage.replay_discarded_monitor_imports must be a boolean")
 
     def to_json_dict(self) -> dict[str, Any]:
         return {

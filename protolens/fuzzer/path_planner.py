@@ -39,10 +39,24 @@ class PathPlanner:
         if disputed and is_client_send_transition(disputed) and not transition_client_seed_message(disputed, fsm.protocol):
             return [self._failed_path(fsm, conflict,
                                      f"client transition {disputed.id!r} has no encodable trigger: {disputed.trigger!r}", start)]
+        require_message = not (disputed and transition_client_seed_message(disputed, fsm.protocol))
         found = self._candidate_prefixes(
             fsm, start, target,
-            require_message=not (disputed and transition_client_seed_message(disputed, fsm.protocol)),
+            require_message=require_message,
         )
+        if not found and not self._graph_connected(fsm, start, target):
+            # When the recorded side entry (e.g., spec client PREPARING) is in a disconnected
+            # component from the target state, fall back to alternate root entries (other side's
+            # recorded initial state or zero-indegree component roots not reachable from start).
+            for alt_start in self._fallback_entry_states(fsm, start, target):
+                alt_found = self._candidate_prefixes(
+                    fsm, alt_start, target,
+                    require_message=require_message,
+                )
+                if alt_found:
+                    start = alt_start
+                    found = alt_found
+                    break
         if not found:
             unsupported = sum(is_client_send_transition(edge) and not transition_client_seed_message(edge, fsm.protocol)
                               for edge in fsm.transitions)
@@ -52,6 +66,77 @@ class PathPlanner:
                 f"excluded {unsupported} client transitions with unencodable triggers", start,
             )]
         return [self._make_path(fsm, conflict, states, transitions) for states, transitions in found]
+
+    @staticmethod
+    def _graph_connected(fsm: ProtocolFSM, start: str, target: str) -> bool:
+        if start == target:
+            return True
+        adj: dict[str, list[str]] = defaultdict(list)
+        for edge in fsm.transitions:
+            adj[edge.source].append(edge.target)
+        seen = {start}
+        queue = [start]
+        while queue:
+            cur = queue.pop(0)
+            for nxt in adj.get(cur, ()):
+                if nxt == target:
+                    return True
+                if nxt not in seen:
+                    seen.add(nxt)
+                    queue.append(nxt)
+        return False
+
+    @staticmethod
+    def _fallback_entry_states(fsm: ProtocolFSM, primary_start: str, target: str) -> list[str]:
+        adj: dict[str, list[str]] = defaultdict(list)
+        rev: dict[str, list[str]] = defaultdict(list)
+        indegree: dict[str, int] = {state: 0 for state in fsm.states}
+        for edge in fsm.transitions:
+            adj[edge.source].append(edge.target)
+            rev[edge.target].append(edge.source)
+            if edge.source != edge.target:
+                indegree[edge.target] = indegree.get(edge.target, 0) + 1
+
+        # States reachable from primary_start are never alternate roots (preserves max_depth/max_expansions).
+        from_primary = {primary_start}
+        q = [primary_start]
+        while q:
+            cur = q.pop(0)
+            for nxt in adj.get(cur, ()):
+                if nxt not in from_primary:
+                    from_primary.add(nxt)
+                    q.append(nxt)
+
+        # Reverse-BFS from target to find ancestors of target.
+        dist_to_target: dict[str, int] = {target: 0}
+        rq = [target]
+        while rq:
+            cur = rq.pop(0)
+            d = dist_to_target[cur]
+            for prev in rev.get(cur, ()):
+                if prev not in dist_to_target:
+                    dist_to_target[prev] = d + 1
+                    rq.append(prev)
+
+        ordered: list[str] = []
+        seen: set[str] = {primary_start}
+        entries = fsm.metadata.get("input_initial_states", {})
+        for side in ("impl", "spec"):
+            cand = entries.get(side)
+            if cand and cand not in seen and cand not in from_primary and cand in dist_to_target:
+                ordered.append(cand)
+                seen.add(cand)
+        if fsm.initial_state and fsm.initial_state not in seen and fsm.initial_state not in from_primary and fsm.initial_state in dist_to_target:
+            ordered.append(fsm.initial_state)
+            seen.add(fsm.initial_state)
+
+        zero_in = [
+            state for state in dist_to_target
+            if state not in seen and state not in from_primary and indegree.get(state, 0) == 0
+        ]
+        zero_in.sort(key=lambda s: (dist_to_target[s], s))
+        ordered.extend(zero_in[:8])
+        return ordered
 
     @staticmethod
     def _entry_state(fsm: ProtocolFSM, target: str, disputed: StateTransition | None) -> str:

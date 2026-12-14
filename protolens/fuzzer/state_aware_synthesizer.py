@@ -18,6 +18,7 @@ class StateAwareTestSynthesizer:
         fsm: ProtocolFSM | None = None,
         *,
         enable_seed_families: bool = True,
+        base_seed_prefixes: list[list[str]] | None = None,
     ) -> list[SeedIntent]:
         conflict_index = {conflict.id: conflict for conflict in conflicts}
         counters: dict[str, int] = defaultdict(int)
@@ -64,6 +65,16 @@ class StateAwareTestSynthesizer:
                         source_candidate_id=path.candidate_id,
                     )
                 )
+        if enable_seed_families and base_seed_prefixes:
+            intents.extend(
+                _synthesize_seed_anchored_intents(
+                    planned_paths,
+                    conflicts,
+                    protocol,
+                    base_seed_prefixes,
+                    seen=seen,
+                )
+            )
         return intents
 
 
@@ -228,6 +239,25 @@ def _missing_guard_messages(messages: list[str], guards: str, protocol: str, las
             return [message for message in messages if _method(message) not in {"PORT", "PASV", "EPRT", "EPSV"}]
     if proto == "smtp":
         return [message for message in messages if _method(message) not in {"EHLO", "MAIL", "RCPT"}]
+    if proto in {"daap-http", "http"}:
+        mutated = list(messages)
+        mutated[last_index] = _append_directive(mutated[last_index], "omit-session")
+        return mutated
+    if proto == "sip":
+        mutated = list(messages)
+        mutated[last_index] = _append_directive(mutated[last_index], "omit-via")
+        return mutated
+    if proto in {"tls", "dtls"}:
+        # Probe handshake transition skipping prerequisite ClientHello / ChangeCipherSpec.
+        if _method(messages[last_index]) in {"CLIENT_HELLO", "CLIENTHELLO"}:
+            return [messages[last_index], "CHANGE_CIPHER_SPEC", "FINISHED"]
+        return [message for message in messages if _method(message) not in {"CLIENT_HELLO", "CLIENTHELLO"}] or ["CHANGE_CIPHER_SPEC", "FINISHED"]
+    if proto == "ssh":
+        # Keep SSH banner but skip KEX / auth prerequisite before target message.
+        target_msg = messages[last_index]
+        if _method(target_msg) not in {"IDENTIFICATION", "VERSION", "KEXINIT", "SSH_MSG_KEXINIT"}:
+            return ["IDENTIFICATION", target_msg]
+        return ["IDENTIFICATION", "SSH_MSG_USERAUTH_REQUEST"]
     return []
 
 
@@ -243,6 +273,20 @@ def _stale_guard_messages(messages: list[str], guards: str, protocol: str, last_
             for message in mutated
         ]
         return mutated
+    if proto in {"daap-http", "http"}:
+        mutated[last_index] = _append_directive(mutated[last_index], "stale-session")
+        return mutated
+    if proto == "sip":
+        mutated[last_index] = _append_directive(mutated[last_index], "stale-session")
+        return mutated
+    if proto == "dtls":
+        mutated[last_index] = _append_directive(mutated[last_index], "epoch=1")
+        return mutated
+    if proto == "tls":
+        mutated[last_index] = _append_directive(mutated[last_index], "version=tls12")
+        return mutated
+    if proto == "ssh":
+        return ["IDENTIFICATION", "SSH_MSG_KEXINIT", "SSH_MSG_NEWKEYS", "SSH_MSG_CHANNEL_OPEN"]
     return []
 
 
@@ -252,10 +296,125 @@ def _malformed_guard_messages(messages: list[str], guards: str, protocol: str, l
     if proto == "rtsp" and any(token in guards for token in ("session", "transport", "valid", "auth")):
         mutated[last_index] = _append_directive(mutated[last_index], "malformed-guard")
         return mutated
-    if proto in {"ftp", "smtp", "http", "daap-http"}:
+    if proto in {"ftp", "smtp", "http", "daap-http", "sip"}:
         mutated[last_index] = _append_directive(mutated[last_index], "malformed")
         return mutated
+    if proto == "tls":
+        mutated[last_index] = _append_directive(mutated[last_index], "suite=ecdhe")
+        return mutated
+    if proto == "dtls":
+        mutated[last_index] = _append_directive(mutated[last_index], "version=bad")
+        return mutated
+    if proto == "ssh":
+        return ["IDENTIFICATION", "SSH_MSG_KEXINIT", "SSH_MSG_KEXDH_INIT", "SSH_MSG_NEWKEYS", "SSH_MSG_SERVICE_REQUEST"]
     return []
+
+
+def _synthesize_seed_anchored_intents(
+    planned_paths: list[PlannedStatePath],
+    conflicts: list[Conflict],
+    protocol: str,
+    base_seed_prefixes: list[list[str]],
+    *,
+    seen: set[tuple[str, tuple[str, ...]]],
+    max_anchored: int = 12,
+) -> list[SeedIntent]:
+    """Anchor conflict probes onto verified prefixes extracted from existing benchmark base seeds."""
+    proto = protocol.lower()
+    if proto not in {"tls", "dtls", "ssh", "sip", "daap-http", "http"}:
+        return []
+
+    probe_tails: list[tuple[str, list[str]]] = []
+    seen_tails: set[tuple[str, ...]] = set()
+    # Collect distinct target commands from reachable planned paths first.
+    for path in planned_paths:
+        if not path.reachable or not path.messages:
+            continue
+        cleaned = _clean_messages(path.messages, protocol)
+        if not cleaned:
+            continue
+        tail = (cleaned[-1],)
+        if tail not in seen_tails:
+            seen_tails.add(tail)
+            probe_tails.append((path.conflict_id, [cleaned[-1]]))
+            if len(probe_tails) >= 6:
+                break
+
+    # Protocol-specific high-value probes when static paths are sparse or collapsed (e.g. TinyDTLS / OpenSSH / OpenSSL).
+    default_conflict_id = conflicts[0].id if conflicts else f"seed_anchored_{proto}"
+    default_probes: dict[str, list[list[str]]] = {
+        "dtls": [
+            ["CLIENT_KEY_EXCHANGE", "CHANGE_CIPHER_SPEC", "FINISHED"],
+            ["CLIENT_HELLO --suite=ecdhe", "CLIENT_KEY_EXCHANGE"],
+            ["CHANGE_CIPHER_SPEC", "FINISHED"],
+            ["ALERT --level=2 --description=40"],
+        ],
+        "tls": [
+            ["CLIENT_HELLO --suite=ecdhe", "CLIENT_KEY_EXCHANGE", "CHANGE_CIPHER_SPEC", "FINISHED"],
+            ["CLIENT_HELLO --version=tls12 --suite=rsa", "CLIENT_KEY_EXCHANGE", "CHANGE_CIPHER_SPEC"],
+            ["CHANGE_CIPHER_SPEC", "FINISHED"],
+            ["CLOSE_NOTIFY"],
+        ],
+        "ssh": [
+            ["SSH_MSG_CHANNEL_OPEN", "SSH_MSG_CHANNEL_REQUEST", "SSH_MSG_CHANNEL_DATA", "SSH_MSG_CHANNEL_CLOSE"],
+            ["SSH_MSG_USERAUTH_REQUEST --method=none"],
+            ["SSH_MSG_SERVICE_REQUEST", "SSH_MSG_USERAUTH_REQUEST", "SSH_MSG_CHANNEL_OPEN"],
+            ["SSH_MSG_CHANNEL_EOF", "SSH_MSG_CHANNEL_CLOSE"],
+        ],
+        "sip": [
+            ["INVITE", "ACK", "BYE"],
+            ["REGISTER --stale-session", "INVITE"],
+            ["OPTIONS", "SUBSCRIBE", "NOTIFY"],
+            ["CANCEL", "BYE"],
+        ],
+        "daap-http": [
+            ["GET /api/search?type=tracks&expression=artist+is+%22a%22"],
+            ["GET /api/library/playlists"],
+            ["PUT /api/player/play"],
+            ["POST /api/queue/items/add?uris=library:track:1"],
+        ],
+    }
+    for tail_msgs in default_probes.get(proto, []):
+        tail_key = tuple(tail_msgs)
+        if tail_key not in seen_tails:
+            seen_tails.add(tail_key)
+            probe_tails.append((default_conflict_id, tail_msgs))
+
+    anchored: list[SeedIntent] = []
+    for base_index, base_msgs in enumerate(base_seed_prefixes[:3]):
+        # Use a meaningful prefix of the verified base seed (keeping handshake/auth prefix intact).
+        prefix_len = max(1, min(len(base_msgs), len(base_msgs) - 1 if len(base_msgs) > 2 else len(base_msgs)))
+        prefix = list(base_msgs[:prefix_len])
+        for probe_index, (conflict_id, tail_msgs) in enumerate(probe_tails):
+            if len(anchored) >= max_anchored:
+                return anchored
+            combined = prefix + list(tail_msgs)
+            key = (conflict_id, tuple(_canonical_message(item) for item in combined))
+            if key in seen:
+                continue
+            seen.add(key)
+            variant = "seed_anchored_conflict_probe" if probe_index < 4 else "seed_anchored_guard_perturbation"
+            seed_id = stable_id("seed", conflict_id, f"anc{base_index}_{probe_index:02d}", variant)
+            anchored.append(
+                SeedIntent(
+                    seed_id=seed_id,
+                    conflict_id=conflict_id,
+                    family_id=stable_id("family", conflict_id),
+                    variant=variant,
+                    objective="Combine a verified benchmark base-seed prefix with a targeted state/guard probe.",
+                    states=[],
+                    messages=combined,
+                    mutation_points=list(range(len(prefix), len(combined))),
+                    required_guards=[],
+                    expected_feedback=["queue_match", "new_path_or_rejection_boundary"],
+                    priority=240,
+                    reachable=True,
+                    reason=f"seed-anchored synthesis from base corpus prefix ({len(prefix)} verified message(s))",
+                    source_path_index=None,
+                    source_candidate_id="",
+                )
+            )
+    return anchored
 
 
 def _priority(conflict: Conflict | None, path: PlannedStatePath, variant: str) -> int:

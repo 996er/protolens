@@ -17,7 +17,17 @@ from typing import Callable, Iterator
 
 from protolens.config import ProtoLensConfig
 from protolens.fsm.fsm_model import FuzzResult, PlannedStatePath, SeedIntent
-from protolens.tools.corpus_encoder import CorpusEncoder
+from protolens.protocols import normalize_protocol
+from protolens.tools.corpus_encoder import CorpusEncoder, list_base_corpus_files
+
+_INITIAL_SEED_CAP_BY_PROTOCOL: dict[str, int] = {
+    "daap-http": 20,
+    "http": 20,
+    "sip": 24,
+    "tls": 24,
+    "dtls": 24,
+    "ssh": 24,
+}
 
 ProgressCallback = Callable[[FuzzResult], None]
 
@@ -58,12 +68,15 @@ class AFLNetAdapter:
         )
         output_dir.parent.mkdir(parents=True, exist_ok=True)
         if seed_intents is not None:
+            has_base_seeds = bool(list_base_corpus_files(corpus_dir))
+            seed_cap = _INITIAL_SEED_CAP_BY_PROTOCOL.get(normalize_protocol(config.protocol)) if has_base_seeds else None
             seed_manifest = self.encoder.write_seed_intents(
                 seed_intents,
                 corpus_dir,
                 config.protocol,
                 managed_manifest=config.run_dir / "aflnet_corpus_manifest.json",
                 seed_manifest_path=config.run_dir / "seed_manifest.json",
+                max_seeds=seed_cap,
             )
             notes.append(
                 "ProtoLens seed intents: "
@@ -92,6 +105,7 @@ class AFLNetAdapter:
                     seed_manifest,
                     config.run_dir,
                     replanning_plan=_read_replanning_plan(config.run_dir / "replanning_plan.json"),
+                    corpus_dir=corpus_dir,
                 )
             else:
                 schedule = self.encoder.write_queue_schedule(paths, corpus_dir, config.run_dir, config.protocol)

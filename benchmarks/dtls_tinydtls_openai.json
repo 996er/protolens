@@ -70,7 +70,7 @@
     "replay_timeout_seconds": 3.0,
     "shutdown_signal": "SIGUSR1",
     "shutdown_seconds": 3.0,
-    "poll_seconds": 1.0,
+    "poll_seconds": 5.0,
     "http_host": "0.0.0.0",
     "http_port": 8892,
     "max_monitor_regions": 20,
@@ -116,6 +116,20 @@
     "chunk_chars": 80000,
     "max_file_bytes": 2000000,
     "max_web_search_calls": 8
+  },
+  "monitor_agent": {
+    "enabled": true,
+    "llm_model": "deepseek-v4-pro",
+    "llm_retries": 4,
+    "max_seed_batch": 3,
+    "max_llm_calls_per_stagnation_signature": 3,
+    "region_failure_threshold": 2,
+    "signature_cooldown_seconds": 600.0,
+    "periodic_trigger_seconds": 1800.0,
+    "yield_backoff_factor": 2.0,
+    "max_yield_backoff_seconds": 3600.0,
+    "skip_when_pending_imports": true,
+    "max_zero_yield_consecutive_rounds": 4
   },
   "llm": {
     "provider": "openai-compatible",

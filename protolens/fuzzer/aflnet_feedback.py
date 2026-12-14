@@ -575,7 +575,7 @@ def _build_execution_fsm(
         }
         for source, target in ipsm.get("edge_pairs", [])[:1000]
     ]
-    candidates = _execution_frontier_candidates(queue_artifacts, protocol)
+    candidates = _execution_frontier_candidates(queue_artifacts, protocol, output_dir=output_dir)
     prefixes = _verified_prefixes(candidates)
     return {
         "format": "protolens.execution_fsm.v1",
@@ -601,7 +601,12 @@ def _build_execution_fsm(
     }
 
 
-def _execution_frontier_candidates(queue_artifacts: list[dict[str, Any]], protocol: str) -> list[dict[str, Any]]:
+def _execution_frontier_candidates(
+    queue_artifacts: list[dict[str, Any]],
+    protocol: str,
+    *,
+    output_dir: Path | None = None,
+) -> list[dict[str, Any]]:
     ranked = sorted(
         queue_artifacts,
         key=lambda item: (
@@ -620,7 +625,21 @@ def _execution_frontier_candidates(queue_artifacts: list[dict[str, Any]], protoc
             payload = path.read_bytes()
         except OSError:
             continue
-        messages = _seed_message_summaries(payload, protocol)
+        replay_chunks: list[bytes] | None = None
+        if output_dir is not None:
+            replay_path = output_dir / "replayable-queue" / str(artifact.get("name", ""))
+            if replay_path.is_file():
+                try:
+                    unpacked = _unpack_replay_messages(replay_path.read_bytes())
+                    if unpacked:
+                        replay_chunks = unpacked
+                except OSError:
+                    pass
+        elif artifact.get("directory") == "replayable-queue":
+            unpacked = _unpack_replay_messages(payload)
+            if unpacked:
+                replay_chunks = unpacked
+        messages = _seed_message_summaries(payload, protocol, pre_split_chunks=replay_chunks)
         commands = [item["method"] for item in messages if item.get("method")]
         if not commands:
             continue
@@ -648,9 +667,15 @@ def _execution_frontier_candidates(queue_artifacts: list[dict[str, Any]], protoc
     return candidates
 
 
-def _seed_message_summaries(payload: bytes, protocol: str) -> list[dict[str, str]]:
+def _seed_message_summaries(
+    payload: bytes,
+    protocol: str,
+    *,
+    pre_split_chunks: list[bytes] | None = None,
+) -> list[dict[str, str]]:
     summaries: list[dict[str, str]] = []
-    for index, chunk in enumerate(_split_seed_messages(payload, protocol or "")[:32]):
+    chunks = pre_split_chunks if pre_split_chunks is not None else _split_seed_messages(payload, protocol or "")
+    for index, chunk in enumerate(chunks[:32]):
         line = chunk.splitlines()[0] if chunk.splitlines() else chunk[:80]
         text = line.decode("utf-8", errors="replace").strip()
         method = wire_method(chunk, protocol) if protocol_profile(protocol).binary else _message_method(text, protocol)
